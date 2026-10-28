@@ -9,6 +9,8 @@ Routes
 POST   /api/v1/templates          — Create a new extraction template
 GET    /api/v1/templates          — List all active templates (workspace)
 GET    /api/v1/templates/{id}     — Get a single template by ID
+GET    /api/v1/templates/{id}/rows        — Extractions as a table
+GET    /api/v1/templates/{id}/export.xlsx — Same table as an Excel file
 PUT    /api/v1/templates/{id}     — Update template (auto-bumps version)
 DELETE /api/v1/templates/{id}     — Soft-delete (isActive = false)
 """
@@ -16,17 +18,21 @@ DELETE /api/v1/templates/{id}     — Soft-delete (isActive = false)
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from prisma.models import User, Workspace
 from prisma.fields import Json
 
 from app.core.auth import get_current_workspace, get_optional_user
+from app.core import field_spec
 from app.core.db import db
-from app.services import activity
+from app.services import activity, spreadsheet, tabular
+from app.services.tabular import LineItems
 from app.core.template_library import LIBRARY_TEMPLATES, get_library_template
 from app.models.schemas import (
+    ExtractionStatus,
     TemplateCreate,
     TemplateResponse,
+    TemplateRowsResponse,
     TemplateUpdate,
     LibraryTemplateResponse,
 )
@@ -56,7 +62,7 @@ def _to_response(template: Any) -> TemplateResponse:
         workspaceId=template.workspaceId,
         name=template.name,
         description=template.description,
-        extractionSchema=raw_schema,
+        extractionSchema=field_spec.for_client(raw_schema),
         version=template.version,
         isActive=template.isActive,
         createdAt=template.createdAt,
@@ -84,7 +90,7 @@ async def create_template(
         data={
             "name": payload.name,
             "description": payload.description,
-            "extractionSchema": Json(payload.schema_),  # type: ignore[arg-type]
+            "extractionSchema": Json(field_spec.stamp_positions(payload.schema_)),  # type: ignore[arg-type]
             "workspace": {"connect": {"id": workspace.id}},
         }
     )
@@ -141,7 +147,7 @@ async def duplicate_library_template(
         data={
             "name": lib_template["name"],
             "description": lib_template.get("description"),
-            "extractionSchema": Json(lib_template["schema"]),  # type: ignore[arg-type]
+            "extractionSchema": Json(field_spec.stamp_positions(lib_template["schema"])),  # type: ignore[arg-type]
             "workspace": {"connect": {"id": workspace.id}},
         }
     )
@@ -213,6 +219,77 @@ async def get_template(
 
 
 # ---------------------------------------------------------------------------
+# GET /templates/{id}/rows — Results table
+# GET /templates/{id}/export.xlsx — Same table as a spreadsheet
+# ---------------------------------------------------------------------------
+
+# Documents that have extracted values worth tabulating.
+_TABLE_STATUSES = [ExtractionStatus.SUCCESS, ExtractionStatus.NEEDS_REVIEW]
+# One export is built in memory: cap it so a huge workspace cannot exhaust the process.
+_EXPORT_MAX_DOCUMENTS = 5000
+
+
+async def _template_or_404(template_id: str, workspace: Workspace) -> Any:
+    template = await db.template.find_first(where={"id": template_id, "workspaceId": workspace.id})
+    if not template:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Template '{template_id}' not found.")
+    return template
+
+
+def _rows_where(workspace: Workspace, template_id: str, statuses: list[ExtractionStatus] | None) -> dict[str, Any]:
+    return {
+        "workspaceId": workspace.id,
+        "templateId": template_id,
+        "status": {"in": [s.value for s in (statuses or _TABLE_STATUSES)]},
+    }
+
+
+@router.get("/{template_id}/rows", response_model=TemplateRowsResponse)
+async def list_template_rows(
+    template_id: str,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    statuses: list[ExtractionStatus] | None = Query(None, alias="status"),
+    line_items: LineItems = Query("collapse", alias="lineItems"),
+    workspace: Workspace = Depends(get_current_workspace),
+) -> TemplateRowsResponse:
+    """
+    Extractions of one template as a table, newest first. Paged by document; with
+    `lineItems=expand` a document contributes one row per line item.
+    """
+    template = await _template_or_404(template_id, workspace)
+    where = _rows_where(workspace, template_id, statuses)
+    documents = await db.documentlog.find_many(where=where, skip=skip, take=limit, order={"createdAt": "desc"})  # type: ignore[arg-type]
+    total = await db.documentlog.count(where=where)  # type: ignore[arg-type]
+    columns, rows = tabular.build(template.extractionSchema, documents, line_items)  # type: ignore[attr-defined]
+    return TemplateRowsResponse(columns=columns, rows=rows, total=total)  # type: ignore[arg-type]
+
+
+@router.get("/{template_id}/export.xlsx")
+async def export_template_xlsx(
+    template_id: str,
+    statuses: list[ExtractionStatus] | None = Query(None, alias="status"),
+    line_items: LineItems = Query("collapse", alias="lineItems"),
+    workspace: Workspace = Depends(get_current_workspace),
+) -> Response:
+    """The results table as an Excel workbook (newest first, up to 5,000 documents)."""
+    template = await _template_or_404(template_id, workspace)
+    documents = await db.documentlog.find_many(
+        where=_rows_where(workspace, template_id, statuses),  # type: ignore[arg-type]
+        take=_EXPORT_MAX_DOCUMENTS,
+        order={"createdAt": "desc"},
+    )
+    columns, rows = tabular.build(template.extractionSchema, documents, line_items)  # type: ignore[attr-defined]
+    content = spreadsheet.to_xlsx(template.name, columns, rows)
+    filename = spreadsheet.safe_filename(template.name)
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'},
+    )
+
+
+# ---------------------------------------------------------------------------
 # PUT /templates/{id} — Update
 # ---------------------------------------------------------------------------
 
@@ -247,7 +324,7 @@ async def update_template(
     if payload.isActive is not None:
         update_data["isActive"] = payload.isActive
     if payload.schema_ is not None:
-        update_data["extractionSchema"] = Json(payload.schema_)  # type: ignore[assignment]
+        update_data["extractionSchema"] = Json(field_spec.stamp_positions(payload.schema_))  # type: ignore[assignment]
         update_data["version"] = existing.version + 1
 
     if not update_data:
