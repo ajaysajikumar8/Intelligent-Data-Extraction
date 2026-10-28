@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Layers, Pencil, Plus, Trash2, Copy, BookOpen, Check } from 'lucide-react'
+import { Layers, Pencil, Plus, Trash2, Copy, BookOpen, Check, Sparkles } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { templates as tmplApi } from '../lib/api'
-import type { LibraryTemplateResponse, TemplateCreate, TemplateResponse, TemplateUpdate } from '../lib/types'
+import type { LibraryTemplateResponse, TemplateCreate, TemplateResponse, TemplateSuggestion, TemplateUpdate } from '../lib/types'
 import { Button } from '../components/ui/Button'
 import { Input, Textarea } from '../components/ui/Input'
 import { FieldBuilder } from '../components/FieldBuilder'
+import { SuggestFromSample } from '../components/SuggestFromSample'
 import { emptyRow, rowsToSchema, schemaToRows, validateRows, type FieldRow } from '../lib/fieldSpec'
 import { Badge } from '../components/ui/Badge'
 import { Modal } from '../components/ui/Modal'
@@ -38,6 +39,9 @@ export function Templates() {
   const [schemaTab, setSchemaTab] = useState<'fields' | 'json'>('fields')
   const [rows, setRows] = useState<FieldRow[]>([])
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const [sampleOpen, setSampleOpen] = useState(false)
+  // The builder holds an unsaved AI proposal: say so until it is saved or closed.
+  const [fromSample, setFromSample] = useState(false)
   const landedOnce = useRef(false)
 
   const [addingSlug, setAddingSlug] = useState<string | null>(null)
@@ -89,6 +93,17 @@ export function Templates() {
     setForm({ name: '', description: '', schema: '{\n  \n}' })
     setRows([emptyRow()])
     resetSchemaUi()
+    setFromSample(false)
+    setModalOpen(true)
+  }
+
+  const openSuggestion = (s: TemplateSuggestion) => {
+    setSampleOpen(false)
+    setEditing(null)
+    setForm({ name: s.name, description: s.description ?? '', schema: JSON.stringify(s.schema, null, 2) })
+    setRows(schemaToRows(s.schema))
+    resetSchemaUi()
+    setFromSample(true)
     setModalOpen(true)
   }
 
@@ -97,6 +112,7 @@ export function Templates() {
     setForm({ name: t.name, description: t.description ?? '', schema: JSON.stringify(t.schema, null, 2) })
     setRows(schemaToRows(t.schema))
     resetSchemaUi()
+    setFromSample(false)
     setModalOpen(true)
   }
 
@@ -146,8 +162,14 @@ export function Templates() {
         toast.success('Template updated')
       } else {
         const payload: TemplateCreate = { name: form.name, description: form.description || undefined, schema: parsed }
-        await tmplApi.create(payload)
+        const created = await tmplApi.create(payload)
         toast.success('Template created')
+        setModalOpen(false)
+        // Show it where it now lives, even when created from the Library tab.
+        await load(true)
+        setActiveTab('my')
+        setHighlightId(created.id)
+        return
       }
       setModalOpen(false)
       load()
@@ -196,9 +218,12 @@ export function Templates() {
           <h1 className={styles.title}>Templates</h1>
           <p className={styles.sub}>Choose the fields you want pulled out of each document type.</p>
         </div>
-        {activeTab === 'my' && (
-          <Button onClick={openCreate}><Plus size={15} /> New template</Button>
-        )}
+        <div className={styles.headerActions}>
+          <Button variant="secondary" onClick={() => setSampleOpen(true)}><Sparkles size={15} /> From a sample</Button>
+          {activeTab === 'my' && (
+            <Button onClick={openCreate}><Plus size={15} /> New template</Button>
+          )}
+        </div>
       </div>
 
       <div className={styles.tabs}>
@@ -230,9 +255,10 @@ export function Templates() {
         list.length === 0 ? (
           <div className={styles.empty}>
             <Layers size={40} style={{ color: 'var(--color-text-subtle)' }} />
-            <p>No templates yet. Create your first one or add one from the library.</p>
-            <div style={{ display: 'flex', gap: 'var(--space-3)' }}>
-              <Button onClick={openCreate}><Plus size={14} /> Create template</Button>
+            <p>No templates yet. Start from one of your documents, create one yourself, or add one from the library.</p>
+            <div className={styles.emptyActions}>
+              <Button onClick={() => setSampleOpen(true)}><Sparkles size={14} /> Start from a sample document</Button>
+              <Button variant="secondary" onClick={openCreate}><Plus size={14} /> Create template</Button>
               <Button variant="secondary" onClick={() => setActiveTab('library')}><BookOpen size={14} /> Browse library</Button>
             </div>
           </div>
@@ -277,8 +303,9 @@ export function Templates() {
         <>
         {list.length === 0 && (
           <p className={styles.libraryHint}>
-            Start from a ready-made template below, or{' '}
-            <button type="button" className={styles.linkBtn} onClick={openCreate}>create one from scratch</button>.
+            Start from a ready-made template below,{' '}
+            <button type="button" className={styles.linkBtn} onClick={() => setSampleOpen(true)}>from one of your documents</button>, or{' '}
+            <button type="button" className={styles.linkBtn} onClick={openCreate}>from scratch</button>.
           </p>
         )}
         <div className={styles.grid}>
@@ -324,7 +351,7 @@ export function Templates() {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editing ? 'Edit template' : 'New template'}
+        title={editing ? 'Edit template' : fromSample ? 'Suggested template' : 'New template'}
         size="lg"
         footer={
           <>
@@ -382,6 +409,11 @@ export function Templates() {
                   {editing && (
                     <p className={styles.preview}>Renaming a field changes its column name in exports and webhooks.</p>
                   )}
+                  {fromSample && (
+                    <p className={styles.suggestedNote} role="status">
+                      <Sparkles size={14} aria-hidden="true" /> Suggested from your sample. Check each field, then create the template. Nothing is saved yet.
+                    </p>
+                  )}
                   <FieldBuilder rows={rows} onChange={changeRows} errors={fieldErrors} />
                 </>
               ) : (
@@ -399,6 +431,8 @@ export function Templates() {
           </div>
         </div>
       </Modal>
+
+      <SuggestFromSample open={sampleOpen} onClose={() => setSampleOpen(false)} onSuggested={openSuggestion} />
     </div>
   )
 }

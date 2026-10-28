@@ -232,6 +232,16 @@ class LibraryTemplateResponse(BaseModel):
         return len(self.extractionSchema.keys()) if isinstance(self.extractionSchema, dict) else 0
 
 
+class TemplateSuggestionResponse(BaseModel):
+    """A proposed template from a sample document (ADR 019). Not saved: the user reviews it first."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    name: str
+    description: str | None = None
+    extractionSchema: dict[str, Any] = Field(..., alias="schema")
+    trialCreditUsed: bool = False
+
+
 class TemplateCreate(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

@@ -24,6 +24,7 @@ import type {
   TemplateResponse,
   TemplateRowsQuery,
   TemplateRowsResponse,
+  TemplateSuggestion,
   TemplateUpdate,
   TokenResponse,
   VerifyEmailResponse,
@@ -230,6 +231,14 @@ export const templates = {
     request<TemplateResponse[]>(`/templates/${opts?.includeInactive ? '?include_inactive=true' : ''}`),
 
   get: (id: string) => request<TemplateResponse>(`/templates/${id}`),
+
+  /** Propose fields from one sample (a file, pasted text or both). Stores nothing. */
+  suggest: (sample: { file?: File; rawInput?: string }) => {
+    const form = new FormData()
+    if (sample.file) form.append('file', sample.file)
+    if (sample.rawInput) form.append('rawInput', sample.rawInput)
+    return request<TemplateSuggestion>('/templates/suggest', { method: 'POST', body: form })
+  },
 
   create: (payload: TemplateCreate) =>
     request<TemplateResponse>('/templates/', {

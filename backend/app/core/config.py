@@ -107,6 +107,12 @@ class Settings(BaseSettings):
     ACTIVITY_RETENTION_DAYS: int = Field(default=365, ge=0)
 
     # ------------------------------------------------------------------ #
+    # "Start from a sample document" (ADR 019): suggestions per workspace per hour. Each one is a
+    # Gemini call (and a trial credit for trial workspaces), so keep it well below extraction volume.
+    # ------------------------------------------------------------------ #
+    TEMPLATE_SUGGEST_LIMIT_PER_HOUR: int = Field(default=10, ge=1)
+
+    # ------------------------------------------------------------------ #
     # Original-document storage (ADR 018). "local" = a directory on disk (development only: hosted
     # platforms have ephemeral disks, so production refuses it). "s3" = any S3-compatible bucket
     # (Cloudflare R2, Backblaze B2, MinIO, AWS S3). The bucket must be private.

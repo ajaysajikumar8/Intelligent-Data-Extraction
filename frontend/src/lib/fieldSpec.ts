@@ -75,9 +75,14 @@ export function toKey(label: string): string {
   return /^[0-9]/.test(key) ? `f_${key}`.slice(0, 64) : key
 }
 
+// Abbreviations shown in capitals in labels (`gstin` → `GSTIN`); the stored key is unchanged.
+const ACRONYMS = new Set(['gst', 'gstin', 'vat', 'pan', 'tin', 'ein', 'po', 'sku', 'hsn', 'sac', 'id', 'iban', 'ifsc', 'swift', 'upi', 'url'])
+
 export function toLabel(key: string): string {
-  const words = key.replace(/_/g, ' ').trim()
-  return words ? words[0].toUpperCase() + words.slice(1) : key
+  const words = key.split('_').filter(Boolean).map((w) => (ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w))
+  if (words.length === 0) return key
+  const text = words.join(' ')
+  return text[0].toUpperCase() + text.slice(1)
 }
 
 export function emptyRow(type: FieldType = 'text'): FieldRow {

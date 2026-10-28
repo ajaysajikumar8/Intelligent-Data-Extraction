@@ -98,7 +98,7 @@ The checks:
 
 **Correction stats.** Report "X% of fields accepted unchanged in the last 30 days" from `/correct` data. This is how users learn to stop double-checking. Small.
 
-### Phase 3: faster setup
+### Phase 3: faster setup (built 2026-10-28 → ADR 019)
 - **Suggest fields from a sample:** `POST /templates/suggest` takes a file or text and returns a field-spec proposal. It stores nothing and never auto-saves. The output is strictly validated, unknown keys are dropped and field counts capped. It costs one trial credit and is rate-limited per workspace. In the UI, "Start from a sample document" opens a pre-filled builder.
 
 ### Phase 4: destinations (order set by the chosen niche)
@@ -127,7 +127,7 @@ The checks:
 - Do #25 (CI check that the schema matches the migrations) before Phase 2.
 
 ## ADRs to write
-016 field-spec format and roles · 017 business checks and status policy · 018 original file storage, privacy, retention · 019 outbound destinations · 020 inbound email addresses.
+016 field-spec format and roles · 017 business checks and status policy · 018 original file storage, privacy, retention · 019 suggest fields from a sample · 020 outbound destinations · 021 inbound email addresses.
 
 ## Open decisions
 1. Rich object values inside `schema` (recommended: no column drift with the JSON editor) or a separate metadata column?
@@ -136,4 +136,4 @@ The checks:
 4. Default date order (ask during onboarding?).
 5. Target niche: decides the Phase 4 order and the gallery contents.
 6. Inbound email provider and domain. Google Cloud project owner for Sheets.
-7. Should suggest-fields cost a credit?
+7. Should suggest-fields cost a credit? Built as: one trial credit (refunded on failure); no cost with an own key or platform fallback. Revisit with pricing.

@@ -115,6 +115,15 @@ export interface LibraryTemplateResponse {
   fieldCount: number
 }
 
+/** A template proposed from a sample document (ADR 019). Nothing is saved until the user creates it. */
+export interface TemplateSuggestion {
+  name: string
+  description: string | null
+  schema: Record<string, unknown>
+  /** True when the suggestion used one of the workspace's free-trial extractions. */
+  trialCreditUsed: boolean
+}
+
 export interface TemplateCreate {
   name: string
   description?: string

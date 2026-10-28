@@ -8,6 +8,7 @@ Routes
 ------
 POST   /api/v1/templates          — Create a new extraction template
 GET    /api/v1/templates          — List all active templates (workspace)
+POST   /api/v1/templates/suggest  — Propose fields from a sample document (nothing is saved)
 GET    /api/v1/templates/{id}     — Get a single template by ID
 GET    /api/v1/templates/{id}/rows        — Extractions as a table
 GET    /api/v1/templates/{id}/export.xlsx — Same table as an Excel file
@@ -15,17 +16,21 @@ PUT    /api/v1/templates/{id}     — Update template (auto-bumps version)
 DELETE /api/v1/templates/{id}     — Soft-delete (isActive = false)
 """
 
+import asyncio
 import logging
-from typing import Any
+from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from prisma.models import User, Workspace
 from prisma.fields import Json
 
 from app.core.auth import get_current_workspace, get_optional_user
 from app.core import field_spec
+from app.core.config import get_settings
 from app.core.db import db
-from app.services import activity, spreadsheet, tabular
+from app.core.signup_guard import enforce_limit
+from app.core.utils import validate_and_read_file
+from app.services import activity, ai_access, failures, field_suggester, gemini_service, spreadsheet, tabular
 from app.services.tabular import LineItems
 from app.core.template_library import LIBRARY_TEMPLATES, get_library_template
 from app.models.schemas import (
@@ -33,6 +38,7 @@ from app.models.schemas import (
     TemplateCreate,
     TemplateResponse,
     TemplateRowsResponse,
+    TemplateSuggestionResponse,
     TemplateUpdate,
     LibraryTemplateResponse,
 )
@@ -105,6 +111,105 @@ async def create_template(
         actor=activity.actor_for(current_user), target_type="template", target_id=template.id,
     )
     return _to_response(template)
+
+
+# ---------------------------------------------------------------------------
+# POST /templates/suggest — Propose fields from a sample document (ADR 019)
+# ---------------------------------------------------------------------------
+
+_SUGGEST_TIMEOUT_S = 60.0
+_SUGGEST_HTTP_STATUS = {
+    failures.FailureCode.RATE_LIMITED: status.HTTP_429_TOO_MANY_REQUESTS,
+    failures.FailureCode.AI_BUSY: status.HTTP_503_SERVICE_UNAVAILABLE,
+    failures.FailureCode.TIMEOUT: status.HTTP_504_GATEWAY_TIMEOUT,
+}
+
+
+@router.post("/suggest", response_model=TemplateSuggestionResponse)
+async def suggest_template(
+    raw_input: Optional[str] = Form(None, alias="rawInput"),
+    file: Optional[UploadFile] = File(None),
+    workspace: Workspace = Depends(get_current_workspace),
+) -> TemplateSuggestionResponse:
+    """
+    Propose a template (name and field-builder fields) from one sample document.
+
+    Nothing is stored, neither the sample nor the proposal: the caller edits it and saves it
+    with POST /templates. Costs one trial credit on the platform key (refunded if no
+    suggestion comes back) and is limited per workspace per hour.
+    """
+    text = (raw_input or "").strip()
+    if not text and file is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Add a sample file or paste its text.")
+    if len(text) > field_suggester.MAX_SAMPLE_CHARS:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            f"The sample text is too long: use at most {field_suggester.MAX_SAMPLE_CHARS:,} characters.",
+        )
+    file_bytes, mime_type = await validate_and_read_file(file) if file is not None else (None, None)
+
+    enforce_limit("template-suggest", workspace.id, get_settings().TEMPLATE_SUGGEST_LIMIT_PER_HOUR)
+    access = await ai_access.acquire(workspace)
+    if access.key_source is None:
+        raise HTTPException(
+            status.HTTP_402_PAYMENT_REQUIRED, failures.failure(failures.FailureCode.NO_AI_KEY).message,
+        )
+
+    try:
+        raw = await _ask_for_suggestion(access, text, file_bytes, mime_type)
+        suggestion = field_suggester.parse(raw)
+    except field_suggester.UnusableSuggestion as exc:
+        await _refund(access, workspace.id)
+        logger.warning("Template suggestion unusable for workspace %s: %s", workspace.id, exc)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "We couldn't suggest fields from this sample. Try a clearer copy, or build the fields yourself.",
+        )
+    except Exception as exc:  # noqa: BLE001 — provider errors become a user-safe message
+        await _refund(access, workspace.id)
+        failure = failures.failure(failures.FailureCode.TIMEOUT) if isinstance(exc, asyncio.TimeoutError) \
+            else failures.classify(exc)
+        logger.warning("Template suggestion failed for workspace %s: %s (%s)", workspace.id, failure.code.value, type(exc).__name__)
+        raise HTTPException(_SUGGEST_HTTP_STATUS.get(failure.code, status.HTTP_502_BAD_GATEWAY), failure.message)
+
+    return TemplateSuggestionResponse(
+        name=suggestion.name,
+        description=suggestion.description,
+        schema=suggestion.schema,
+        trialCreditUsed=access.trial_credit_held,
+    )
+
+
+async def _ask_for_suggestion(
+    access: ai_access.AiAccess, text: str, file_bytes: bytes | None, mime_type: str | None,
+) -> str:
+    """One Gemini call on the workspace key, falling back to the platform key on quota (as extraction does)."""
+    async def call(api_key: str | None) -> str:
+        if file_bytes is not None and text:
+            coro = gemini_service.generate_with_text_and_file(
+                field_suggester.PROMPT, text, file_bytes, mime_type or "application/octet-stream", api_key=api_key,
+            )
+        elif file_bytes is not None:
+            coro = gemini_service.generate_with_file(
+                field_suggester.PROMPT, file_bytes, mime_type or "application/octet-stream", api_key=api_key,
+            )
+        else:
+            coro = gemini_service.generate_text(f"{field_suggester.PROMPT}\nSample document:\n{text}", api_key=api_key)
+        return await asyncio.wait_for(coro, timeout=_SUGGEST_TIMEOUT_S)
+
+    if not access.custom_api_key:
+        return await call(None)
+    try:
+        return await call(access.custom_api_key)
+    except Exception as exc:
+        if access.allow_platform_fallback and gemini_service.is_quota_error(exc):
+            return await call(None)
+        raise
+
+
+async def _refund(access: ai_access.AiAccess, workspace_id: str) -> None:
+    if access.trial_credit_held:
+        await ai_access.refund_trial_credit(workspace_id)
 
 
 # ---------------------------------------------------------------------------
