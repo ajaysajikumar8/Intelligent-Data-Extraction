@@ -7,6 +7,7 @@ import { VerifyEmail } from './pages/VerifyEmail'
 import { Dashboard } from './pages/Dashboard'
 import { Submit } from './pages/Submit'
 import { Logs } from './pages/Logs'
+import { Results } from './pages/Results'
 import { Activity } from './pages/Activity'
 import { Templates } from './pages/Templates'
 import { Settings } from './pages/Settings'
@@ -28,6 +29,7 @@ export function App() {
           <Route path="/dashboard"  element={<Dashboard />} />
           <Route path="/submit"     element={<Submit />} />
           <Route path="/logs"       element={<Logs />} />
+          <Route path="/results"    element={<Results />} />
           <Route path="/activity"   element={<Activity />} />
           <Route path="/templates"  element={<Templates />} />
           <Route path="/integrations" element={<Integrations />} />

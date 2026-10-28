@@ -67,6 +67,21 @@ export interface WorkspaceResponse {
   allowPlatformFallback: boolean
   /** Free-trial extractions left on the platform key (used only while no own key is set). */
   trialExtractionsRemaining: number
+  /** Document format preferences (ADR 017). null = "ask me when unsure". */
+  dateOrder: DateOrder | null
+  dateFormat: DateFormat
+  decimalSeparator: DecimalSeparator | null
+}
+
+export type DateOrder = 'DMY' | 'MDY'
+export type DateFormat = 'ISO' | 'DMY' | 'MDY'
+export type DecimalSeparator = 'DOT' | 'COMMA'
+
+/** Only the keys sent are changed; null resets order/separator to "ask me when unsure". */
+export interface WorkspacePreferencesUpdate {
+  dateOrder?: DateOrder | null
+  dateFormat?: DateFormat
+  decimalSeparator?: DecimalSeparator | null
 }
 
 export interface TokenResponse {
@@ -113,6 +128,38 @@ export interface TemplateUpdate {
   isActive?: boolean
 }
 
+// ── Results table (GET /templates/{id}/rows) ───────────────────────────────
+
+export interface TableColumn {
+  /** Key into `TableRow.values`; "line_items.amount" for an expanded list column. */
+  key: string
+  label: string
+  type: 'text' | 'number' | 'date' | 'money' | 'boolean' | 'list'
+}
+
+export interface TableRow {
+  documentId: string
+  fileName: string | null
+  status: ExtractionStatus
+  createdAt: string
+  values: Record<string, unknown>
+}
+
+export interface TemplateRowsResponse {
+  columns: TableColumn[]
+  rows: TableRow[]
+  /** Documents (not rows) matching the filters. */
+  total: number
+}
+
+export interface TemplateRowsQuery {
+  skip?: number
+  limit?: number
+  status?: ExtractionStatus[]
+  /** "expand" = one row per line item, document fields repeated. */
+  lineItems?: 'collapse' | 'expand'
+}
+
 // ── Document Logs ──────────────────────────────────────────────────────────
 
 /** Live progress written by the extraction pipeline while a document is PENDING/PROCESSING. */
@@ -148,7 +195,40 @@ export interface DocumentLogResponse {
   apiKeySource: ApiKeySource | null
   /** Gemini model of the last successful call. */
   modelUsed: string | null
+  /** Business checks (ADR 017); null for documents processed before checks existed. */
+  checks: DocumentCheck[] | null
+  /** True while the uploaded original can be fetched with `logs.file()` (ADR 018). */
+  hasFile: boolean
+  /** When the original (file and text) will be deleted; null while in flight. */
+  originalExpiresAt: string | null
+  /** Set once the original was deleted (expired or discarded). */
+  originalDeletedAt: string | null
   createdAt: string
+}
+
+/** One business-check finding (ADR 017). Any `warning` sends a document to review. */
+export interface DocumentCheck {
+  /** e.g. date_ambiguous, date_order_mismatch, date_two_digit_year, date_unreadable, date_converted,
+   *  amount_ambiguous, amount_unreadable, totals_mismatch, credit_note_sign, duplicate_document */
+  code: string
+  severity: 'warning' | 'info'
+  /** Field path: "invoice_date", or "line_items[0].amount" inside a list. */
+  field?: string
+  message: string
+  /** The printed value as it appeared in the document. */
+  original?: unknown
+  /** Possible readings (ISO dates, or numbers) for one-click review. */
+  options?: unknown[]
+  /** For duplicate_document: the earlier document. */
+  relatedDocumentId?: string
+}
+
+/** A flagged document whose original will be deleted soon (GET /logs/expiring). */
+export interface ExpiringOriginal {
+  id: string
+  fileName: string | null
+  status: ExtractionStatus
+  originalExpiresAt: string
 }
 
 // ── Workspace Members ──────────────────────────────────────────────────────

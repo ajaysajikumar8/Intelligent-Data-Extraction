@@ -1,0 +1,73 @@
+.list { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; }
+
+.field {
+  padding: var(--space-3);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-left-width: 3px;
+  border-radius: var(--radius-md);
+  min-width: 0;
+}
+.field[data-level='Low'] { border-left-color: var(--color-error); background: var(--color-error-subtle); }
+.field[data-level='Medium'] { border-left-color: var(--color-warning); background: var(--color-warning-subtle); }
+
+.label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+  color: var(--color-text-muted);
+  margin-bottom: var(--space-1);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: var(--font-medium);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-full);
+}
+.badge[data-level='Low'] { color: var(--color-error); background: var(--color-error-subtle); }
+.badge[data-level='Medium'] { color: var(--color-warning); background: var(--color-warning-subtle); }
+
+.dd { margin: 0; min-width: 0; }
+.value { font-size: var(--text-base); color: var(--color-text); overflow-wrap: anywhere; white-space: pre-wrap; }
+.muted { font-size: var(--text-sm); color: var(--color-text-subtle); }
+
+.chips { display: flex; flex-wrap: wrap; gap: var(--space-1); list-style: none; margin: 0; padding: 0; }
+.chip {
+  font-size: var(--text-sm);
+  padding: 2px var(--space-2);
+  background: var(--color-surface-2);
+  border-radius: var(--radius-full);
+  overflow-wrap: anywhere;
+}
+
+.tableWrap {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+.table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+.th {
+  padding: 6px var(--space-3);
+  text-align: left;
+  font-size: var(--text-xs);
+  font-weight: var(--font-semibold);
+  color: var(--color-text-subtle);
+  background: var(--color-surface-2);
+  white-space: nowrap;
+}
+.table td { padding: 6px var(--space-3); border-top: 1px solid var(--color-border); color: var(--color-text); vertical-align: top; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Business-check notes (ADR 017) */
+.notes { list-style: none; margin: var(--space-1) 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.note { font-size: var(--text-xs); line-height: 1.5; color: var(--color-text-subtle); overflow-wrap: anywhere; }
+.note[data-severity='warning'] { color: var(--color-warning); }
+.note a { color: var(--color-accent); text-decoration: underline; }

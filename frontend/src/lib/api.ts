@@ -15,12 +15,15 @@ import type {
   ActivityLogEntry,
   DocumentLogDetailResponse,
   DocumentLogResponse,
+  ExpiringOriginal,
   ExtractionStatus,
   InboundSecretResponse,
   LibraryTemplateResponse,
   Source,
   TemplateCreate,
   TemplateResponse,
+  TemplateRowsQuery,
+  TemplateRowsResponse,
   TemplateUpdate,
   TokenResponse,
   VerifyEmailResponse,
@@ -29,6 +32,7 @@ import type {
   WebhookResponse,
   WebhookUpdate,
   WorkspaceMember,
+  WorkspacePreferencesUpdate,
   WorkspaceResponse,
 } from './types'
 
@@ -56,6 +60,27 @@ async function request<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
+  const response = await send(path, options)
+
+  // 204 No Content
+  if (response.status === 204) return undefined as T
+
+  return response.json() as Promise<T>
+}
+
+/** Fetch a file (e.g. an export) with the same auth and error handling, and save it. */
+async function download(path: string, filename: string): Promise<void> {
+  const blob = await (await send(path)).blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+/** Send a request; throws ApiError on any non-2xx response. */
+async function send(path: string, options: RequestInit = {}): Promise<Response> {
   const token = getToken()
   const headers = new Headers(options.headers)
 
@@ -112,10 +137,7 @@ async function request<T>(
     throw new ApiError(response.status, detail, fieldErrors)
   }
 
-  // 204 No Content
-  if (response.status === 204) return undefined as T
-
-  return response.json() as Promise<T>
+  return response
 }
 
 // ── Auth endpoints ─────────────────────────────────────────────────────────
@@ -156,6 +178,13 @@ export const auth = {
 
 export const workspaces = {
   get: () => request<WorkspaceResponse>('/workspaces/current'),
+
+  /** Document format preferences (owner only). Applies to documents processed from now on. */
+  updatePreferences: (payload: WorkspacePreferencesUpdate) =>
+    request<WorkspaceResponse>('/workspaces/current/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   update: (name: string) =>
     request<WorkspaceResponse>('/workspaces/current', {
@@ -216,6 +245,23 @@ export const templates = {
 
   delete: (id: string) =>
     request<void>(`/templates/${id}`, { method: 'DELETE' }),
+
+  /** Extractions of one template as a table (SUCCESS + NEEDS_REVIEW unless `status` is given). */
+  rows: (id: string, opts: TemplateRowsQuery = {}) =>
+    request<TemplateRowsResponse>(`/templates/${id}/rows${rowsQuery(opts)}`),
+
+  exportXlsx: (id: string, filename: string, opts: Omit<TemplateRowsQuery, 'skip' | 'limit'> = {}) =>
+    download(`/templates/${id}/export.xlsx${rowsQuery(opts)}`, filename),
+}
+
+function rowsQuery(opts: TemplateRowsQuery): string {
+  const params = new URLSearchParams()
+  if (opts.skip) params.set('skip', String(opts.skip))
+  if (opts.limit) params.set('limit', String(opts.limit))
+  if (opts.lineItems) params.set('lineItems', opts.lineItems)
+  for (const s of opts.status ?? []) params.append('status', s)
+  const qs = params.toString()
+  return qs ? `?${qs}` : ''
 }
 
 // ── Ingest endpoints ───────────────────────────────────────────────────────
@@ -340,7 +386,7 @@ export const logs = {
   get: (documentId: string) =>
     request<DocumentLogDetailResponse>(`/logs/${documentId}`),
 
-  /** Re-queue a document that failed for a temporary reason. Text submissions only. */
+  /** Re-queue a document that failed for a temporary reason (files too, while the original is kept). */
   retry: (documentId: string) =>
     request<DocumentLogResponse>(`/logs/${documentId}/retry`, { method: 'POST' }),
 
@@ -354,4 +400,14 @@ export const logs = {
       method: 'POST',
       body: JSON.stringify({ correctedJson }),
     }),
+
+  /** The stored original as a Blob (render with an object URL). 410 once it was deleted. */
+  file: async (documentId: string): Promise<Blob> => (await send(`/logs/${documentId}/file`)).blob(),
+
+  /** "Discard original": delete the stored file and text now; extracted data stays. */
+  discardOriginal: (documentId: string) =>
+    request<DocumentLogDetailResponse>(`/logs/${documentId}/original`, { method: 'DELETE' }),
+
+  /** Flagged documents whose original will be deleted within `withinDays` days (reminder banner). */
+  expiring: (withinDays = 7) => request<ExpiringOriginal[]>(`/logs/expiring?withinDays=${withinDays}`),
 }

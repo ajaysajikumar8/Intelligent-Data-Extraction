@@ -5,6 +5,8 @@ import { templates as tmplApi } from '../lib/api'
 import type { LibraryTemplateResponse, TemplateCreate, TemplateResponse, TemplateUpdate } from '../lib/types'
 import { Button } from '../components/ui/Button'
 import { Input, Textarea } from '../components/ui/Input'
+import { FieldBuilder } from '../components/FieldBuilder'
+import { emptyRow, rowsToSchema, schemaToRows, validateRows, type FieldRow } from '../lib/fieldSpec'
 import { Badge } from '../components/ui/Badge'
 import { Modal } from '../components/ui/Modal'
 import { Skeleton } from '../components/ui/Skeleton'
@@ -13,6 +15,14 @@ import styles from './Templates.module.css'
 function parseSchema(raw: string): Record<string, unknown> | null {
   try { return JSON.parse(raw) } catch { return null }
 }
+
+/** A JSON object (not an array, string or number) that the Fields tab can read. */
+function parseSchemaObject(raw: string): Record<string, unknown> | null {
+  const parsed: unknown = parseSchema(raw)
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null
+}
+
+const PREVIEW_FIELDS = 4
 
 export function Templates() {
   const [activeTab, setActiveTab] = useState<'my' | 'library'>('my')
@@ -25,6 +35,10 @@ export function Templates() {
   const [saving, setSaving] = useState(false)
   const [form, setForm] = useState({ name: '', description: '', schema: '{\n  \n}' })
   const [schemaError, setSchemaError] = useState('')
+  const [schemaTab, setSchemaTab] = useState<'fields' | 'json'>('fields')
+  const [rows, setRows] = useState<FieldRow[]>([])
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const landedOnce = useRef(false)
 
   const [addingSlug, setAddingSlug] = useState<string | null>(null)
   const [highlightId, setHighlightId] = useState<string | null>(null)
@@ -37,6 +51,13 @@ export function Templates() {
     return counts
   }, [list])
 
+  // First field labels of each library template, shown as a preview on its card.
+  const libraryPreviews = useMemo(() => {
+    const previews = new Map<string, string[]>()
+    libraryList.forEach((t) => previews.set(t.slug, schemaToRows(t.schema).slice(0, PREVIEW_FIELDS).map((r) => r.label)))
+    return previews
+  }, [libraryList])
+
   // `silent` refreshes in place without flashing the skeleton grid.
   const load = (silent = false) => {
     if (!silent) setLoading(true)
@@ -44,6 +65,11 @@ export function Templates() {
       .then(([myTemplates, libTemplates]) => {
         setList(myTemplates)
         setLibraryList(libTemplates)
+        // New workspaces land on the ready-made templates first.
+        if (!landedOnce.current) {
+          landedOnce.current = true
+          if (myTemplates.length === 0) setActiveTab('library')
+        }
       })
       .finally(() => setLoading(false))
   }
@@ -61,19 +87,55 @@ export function Templates() {
   const openCreate = () => {
     setEditing(null)
     setForm({ name: '', description: '', schema: '{\n  \n}' })
-    setSchemaError('')
+    setRows([emptyRow()])
+    resetSchemaUi()
     setModalOpen(true)
   }
 
   const openEdit = (t: TemplateResponse) => {
     setEditing(t)
     setForm({ name: t.name, description: t.description ?? '', schema: JSON.stringify(t.schema, null, 2) })
-    setSchemaError('')
+    setRows(schemaToRows(t.schema))
+    resetSchemaUi()
     setModalOpen(true)
   }
 
+  const resetSchemaUi = () => {
+    setSchemaTab('fields')
+    setSchemaError('')
+    setFieldErrors({})
+  }
+
+  const changeRows = (next: FieldRow[]) => {
+    setRows(next)
+    setFieldErrors({})
+  }
+
+  const switchTab = (tab: 'fields' | 'json') => {
+    if (tab === schemaTab) return
+    if (tab === 'json') {
+      // Skip untouched blank rows so they don't serialise as an empty key.
+      const schema = rowsToSchema(rows.filter((r) => r.key || r.label))
+      setForm((f) => ({ ...f, schema: JSON.stringify(schema, null, 2) }))
+      setFieldErrors({})
+    } else {
+      const parsed = parseSchemaObject(form.schema)
+      if (!parsed) { setSchemaError('Invalid JSON schema.'); return }
+      setRows(schemaToRows(parsed))
+      setSchemaError('')
+    }
+    setSchemaTab(tab)
+  }
+
   const handleSave = async () => {
-    const parsed = parseSchema(form.schema)
+    let parsed: Record<string, unknown> | null
+    if (schemaTab === 'fields') {
+      const errors = validateRows(rows)
+      if (Object.keys(errors).length > 0) { setFieldErrors(errors); return }
+      parsed = rowsToSchema(rows)
+    } else {
+      parsed = parseSchema(form.schema)
+    }
     if (!parsed) { setSchemaError('Invalid JSON schema.'); return }
     if (!form.name.trim()) { toast.error('Name is required.'); return }
     setSaving(true)
@@ -132,7 +194,7 @@ export function Templates() {
       <div className={styles.header}>
         <div>
           <h1 className={styles.title}>Templates</h1>
-          <p className={styles.sub}>Define JSON schemas that Gemini uses as extraction targets.</p>
+          <p className={styles.sub}>Choose the fields you want pulled out of each document type.</p>
         </div>
         {activeTab === 'my' && (
           <Button onClick={openCreate}><Plus size={15} /> New template</Button>
@@ -212,6 +274,13 @@ export function Templates() {
           </div>
         )
       ) : (
+        <>
+        {list.length === 0 && (
+          <p className={styles.libraryHint}>
+            Start from a ready-made template below, or{' '}
+            <button type="button" className={styles.linkBtn} onClick={openCreate}>create one from scratch</button>.
+          </p>
+        )}
         <div className={styles.grid}>
           {libraryList.map((t) => {
             const added = addedCounts.get(t.name) ?? 0
@@ -223,6 +292,10 @@ export function Templates() {
                   <Badge variant="info" dot={false}>Pre-built</Badge>
                 </div>
                 {t.description && <p className={styles.cardDesc}>{t.description}</p>}
+                <p className={styles.preview}>
+                  {libraryPreviews.get(t.slug)?.join(' · ')}
+                  {t.fieldCount > PREVIEW_FIELDS && ` · +${t.fieldCount - PREVIEW_FIELDS} more`}
+                </p>
               </div>
               <div className={styles.cardMeta}>
                 <span>{t.fieldCount} fields</span>
@@ -245,6 +318,7 @@ export function Templates() {
             )
           })}
         </div>
+        </>
       )}
 
       <Modal
@@ -277,15 +351,52 @@ export function Templates() {
             onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
             placeholder="Extracts key fields from invoice documents"
           />
-          <Textarea
-            label="JSON Schema"
-            id="tmpl-schema"
-            value={form.schema}
-            onChange={(e) => { setForm((f) => ({ ...f, schema: e.target.value })); setSchemaError('') }}
-            style={{ minHeight: 260, fontFamily: "'JetBrains Mono', monospace", fontSize: 'var(--text-sm)' }}
-            error={schemaError}
-            hint='Top-level keys become the extracted fields. E.g. {"invoice_number": "string", "total": "number"}'
-          />
+          <div className={styles.schemaSection}>
+            <div className={styles.modalTabs} role="tablist" aria-label="Schema editor">
+              <button
+                type="button"
+                role="tab"
+                id="tmpl-tab-fields"
+                aria-selected={schemaTab === 'fields'}
+                aria-controls="tmpl-panel"
+                className={`${styles.modalTab} ${schemaTab === 'fields' ? styles.active : ''}`}
+                onClick={() => switchTab('fields')}
+              >
+                Fields
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="tmpl-tab-json"
+                aria-selected={schemaTab === 'json'}
+                aria-controls="tmpl-panel"
+                className={`${styles.modalTab} ${schemaTab === 'json' ? styles.active : ''}`}
+                onClick={() => switchTab('json')}
+              >
+                Advanced (JSON)
+              </button>
+            </div>
+            <div id="tmpl-panel" role="tabpanel" aria-labelledby={`tmpl-tab-${schemaTab}`}>
+              {schemaTab === 'fields' ? (
+                <>
+                  {editing && (
+                    <p className={styles.preview}>Renaming a field changes its column name in exports and webhooks.</p>
+                  )}
+                  <FieldBuilder rows={rows} onChange={changeRows} errors={fieldErrors} />
+                </>
+              ) : (
+                <Textarea
+                  label="JSON Schema"
+                  id="tmpl-schema"
+                  value={form.schema}
+                  onChange={(e) => { setForm((f) => ({ ...f, schema: e.target.value })); setSchemaError('') }}
+                  style={{ minHeight: 260, fontFamily: "'JetBrains Mono', monospace", fontSize: 'var(--text-sm)' }}
+                  error={schemaError}
+                  hint='Top-level keys become the extracted fields. E.g. {"invoice_number": "string", "total": "number"}'
+                />
+              )}
+            </div>
+          </div>
         </div>
       </Modal>
     </div>

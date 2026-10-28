@@ -82,17 +82,24 @@ export type Retryability =
   /** Would be retryable, but the original upload was not stored. */
   | { kind: 'needs-reupload'; reason: string }
 
+export const ORIGINAL_DELETED_MESSAGE = 'Original deleted — submit the document again.'
+
 export function retryability(log: {
   status: string
   validationErrors: unknown
   rawInput: string | null
   fileName: string | null
+  /** The stored upload can still be fetched (ADR 018): file documents are retried from it. */
+  hasFile?: boolean
+  originalDeletedAt?: string | null
 }): Retryability {
   if (log.status !== 'FAILED' || !isRecord(log.validationErrors)) return { kind: 'none' }
   const code = log.validationErrors.code
   if (typeof code !== 'string' || !RETRYABLE_CODES.has(code)) return { kind: 'none' }
+  if (log.originalDeletedAt) return { kind: 'needs-reupload', reason: ORIGINAL_DELETED_MESSAGE }
+  if (log.hasFile) return { kind: 'ok' }
   if (log.fileName || !log.rawInput?.trim()) {
-    return { kind: 'needs-reupload', reason: "Uploaded files aren't stored, so please upload this document again." }
+    return { kind: 'needs-reupload', reason: "The original wasn't stored, so please upload this document again." }
   }
   return { kind: 'ok' }
 }
