@@ -4,6 +4,7 @@ logs.py — Document extraction audit log API.
 Routes
 ------
   GET    /api/v1/logs/expiring?withinDays=7   flagged documents whose original is deleted soon (banner)
+  GET    /api/v1/logs/review-stats?days=30    share of reviewed fields kept as extracted (Overview)
   GET    /api/v1/logs/{document_id}/file      the stored original file (ADR 018)
   DELETE /api/v1/logs/{document_id}/original  "Discard original": delete the file and text now
   GET /api/v1/logs/{document_id}
@@ -32,8 +33,14 @@ from pydantic import BaseModel
 from app.api.ingest import check_in_flight
 from app.core.auth import get_current_workspace, get_optional_user
 from app.core.db import db
-from app.models.schemas import DocumentLogDetailResponse, DocumentLogResponse, WebhookDeliveryResponse
-from app.services import activity, business_checks, extraction_queue, failures, retention, storage, webhook_dispatcher
+from app.models.schemas import (
+    DocumentLogDetailResponse,
+    DocumentLogResponse,
+    ReviewStatsResponse,
+    TemplateReviewStats,
+    WebhookDeliveryResponse,
+)
+from app.services import activity, business_checks, extraction_queue, failures, retention, review_stats, storage, webhook_dispatcher
 from app.services.extraction_pipeline import validate_correction, workspace_formats
 
 logger = logging.getLogger("app.api.logs")
@@ -100,6 +107,30 @@ async def list_expiring_originals(
         )
         for d in docs
     ]
+
+
+@router.get("/review-stats", response_model=ReviewStatsResponse)
+async def get_review_stats(
+    days: int = Query(30, ge=7, le=90),
+    workspace: Workspace = Depends(get_current_workspace),
+) -> ReviewStatsResponse:
+    """How often reviewed values were right as extracted, overall and per template."""
+    stats = await review_stats.review_stats(workspace.id, days)
+    return ReviewStatsResponse(
+        days=stats.days,
+        reviewedDocuments=stats.reviewed_documents,
+        correctedDocuments=stats.corrected_documents,
+        noReviewDocuments=stats.no_review_documents,
+        fieldsReviewed=stats.fields.reviewed,
+        fieldsUnchanged=stats.fields.unchanged,
+        templates=[
+            TemplateReviewStats(
+                templateId=t.template_id, name=t.name, documents=t.documents,
+                fieldsReviewed=t.fields.reviewed, fieldsUnchanged=t.fields.unchanged,
+            )
+            for t in stats.templates
+        ],
+    )
 
 
 @router.get("/{document_id}/file", response_class=Response)

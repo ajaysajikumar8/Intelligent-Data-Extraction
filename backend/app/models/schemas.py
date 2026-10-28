@@ -458,3 +458,26 @@ class DocumentLogDetailResponse(DocumentLogResponse):
     Returned by GET /api/v1/logs/{id}.
     """
     webhookDeliveries: list[WebhookDeliveryResponse] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Review stats ("how often is it right?")
+# ==============================================================================
+
+class TemplateReviewStats(BaseModel):
+    templateId: str
+    name: str
+    documents: int
+    fieldsReviewed: int
+    fieldsUnchanged: int
+
+
+class ReviewStatsResponse(BaseModel):
+    """Reviewed documents in the last `days` days and how many of their fields were kept as extracted."""
+    days: int
+    reviewedDocuments: int
+    correctedDocuments: int
+    noReviewDocuments: int
+    fieldsReviewed: int
+    fieldsUnchanged: int
+    templates: list[TemplateReviewStats]

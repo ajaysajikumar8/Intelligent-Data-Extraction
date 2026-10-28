@@ -19,6 +19,7 @@ import type {
   ExtractionStatus,
   InboundSecretResponse,
   LibraryTemplateResponse,
+  ReviewStats,
   Source,
   TemplateCreate,
   TemplateResponse,
@@ -419,4 +420,7 @@ export const logs = {
 
   /** Flagged documents whose original will be deleted within `withinDays` days (reminder banner). */
   expiring: (withinDays = 7) => request<ExpiringOriginal[]>(`/logs/expiring?withinDays=${withinDays}`),
+
+  /** Share of reviewed fields kept as extracted, overall and per template. */
+  reviewStats: (days = 30) => request<ReviewStats>(`/logs/review-stats?days=${days}`),
 }

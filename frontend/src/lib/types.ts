@@ -233,6 +233,26 @@ export interface DocumentCheck {
 }
 
 /** A flagged document whose original will be deleted soon (GET /logs/expiring). */
+export interface TemplateReviewStats {
+  templateId: string
+  name: string
+  documents: number
+  fieldsReviewed: number
+  fieldsUnchanged: number
+}
+
+/** How often reviewed values were right as extracted (GET /logs/review-stats). */
+export interface ReviewStats {
+  days: number
+  reviewedDocuments: number
+  correctedDocuments: number
+  /** Succeeded without ever needing review. */
+  noReviewDocuments: number
+  fieldsReviewed: number
+  fieldsUnchanged: number
+  templates: TemplateReviewStats[]
+}
+
 export interface ExpiringOriginal {
   id: string
   fileName: string | null

@@ -96,7 +96,7 @@ The checks:
 - **Cost:** at roughly 1 MB per file, storage is about 30 days of flagged files plus one day of successful ones per workspace: negligible next to Gemini, and no effect on pricing.
 - Unblocks part of #19: retrying file extractions (within the 30 days) and persisting unsent batch files.
 
-**Correction stats.** Report "X% of fields accepted unchanged in the last 30 days" from `/correct` data. This is how users learn to stop double-checking. Small.
+**Correction stats** (built 2026-10-28). Report "X% of fields accepted unchanged in the last 30 days" from `/correct` data: `GET /logs/review-stats` (from review activity entries + `ExtractionCorrection` diffs, no migration) and an Overview panel with a per-template breakdown. This is how users learn to stop double-checking. Small.
 
 ### Phase 3: faster setup (built 2026-10-28 → ADR 019)
 - **Suggest fields from a sample:** `POST /templates/suggest` takes a file or text and returns a field-spec proposal. It stores nothing and never auto-saves. The output is strictly validated, unknown keys are dropped and field counts capped. It costs one trial credit and is rate-limited per workspace. In the UI, "Start from a sample document" opens a pre-filled builder.
