@@ -500,3 +500,62 @@ async def test_inbound_extraction_uses_workspace_fallback_setting():
         log = await db.documentlog.find_unique(where={"id": doc_id})
         assert log.status == "SUCCESS", log.validationErrors
         await _cleanup(ws)
+
+
+# ---------------------------------------------------------------------------
+# Rate limits (429): wait out short per-minute limits, fail fast on daily quotas
+# ---------------------------------------------------------------------------
+
+def _rate_limit(delay: str | None, quota_id: str = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"):
+    details: list[dict] = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [{"quotaId": quota_id}]}]
+    if delay is not None:
+        details.append({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay})
+    body = {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED", "details": details}}
+    return genai_errors.ClientError(429, httpx.Response(429, json=body))
+
+
+@pytest.mark.parametrize("err, expected", [
+    (_rate_limit("23s"), 23.0),
+    (_rate_limit("0.5s"), 0.5),
+    (_rate_limit("45s"), None),  # longer than we are willing to hold a job
+    (_rate_limit(None), None),
+    (_rate_limit("10s", "GenerateRequestsPerDayPerProjectPerModel-FreeTier"), None),
+])
+def test_rate_limit_retry_delay(err, expected):
+    assert failures.rate_limit_retry_delay(err) == expected
+
+
+def test_rate_limit_delay_ignores_other_errors():
+    assert failures.rate_limit_retry_delay(_api_error(genai_errors.ServerError, 503)) is None
+
+
+@pytest.mark.asyncio
+async def test_short_rate_limit_is_waited_out_and_succeeds():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        ws = await _make_workspace(client)
+        tmpl_id = await _make_template(client, ws["headers"])
+        extracted = json.dumps({"vendor_name": "Acme"})
+        with patch("app.services.gemini_service.generate_text",
+                   new=AsyncMock(side_effect=[tmpl_id, _rate_limit("1s"), extracted])), \
+             patch("app.services.extraction_pipeline.asyncio.sleep", new=AsyncMock()) as sleep:
+            res = await client.post("/api/v1/ingest/", data={"rawInput": "Invoice"}, headers=ws["headers"])
+            await extraction_queue.wait_idle()
+        doc = await db.documentlog.find_unique(where={"id": res.json()["id"]})
+        assert doc.status == "SUCCESS"
+        assert 1.0 <= sleep.await_args.args[0] <= 2.0
+
+
+@pytest.mark.asyncio
+async def test_daily_quota_fails_fast_without_waiting():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        ws = await _make_workspace(client)
+        tmpl_id = await _make_template(client, ws["headers"])
+        daily = _rate_limit("10s", "GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+        with patch("app.services.gemini_service.generate_text", new=AsyncMock(side_effect=[tmpl_id, daily])), \
+             patch("app.services.extraction_pipeline.asyncio.sleep", new=AsyncMock()) as sleep:
+            res = await client.post("/api/v1/ingest/", data={"rawInput": "Invoice"}, headers=ws["headers"])
+            await extraction_queue.wait_idle()
+        doc = await db.documentlog.find_unique(where={"id": res.json()["id"]})
+        assert doc.status == "FAILED"
+        sleep.assert_not_awaited()

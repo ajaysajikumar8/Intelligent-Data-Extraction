@@ -49,6 +49,24 @@ enum ExtractionStatus {
   UNMATCHED // No template matched the document intent
 }
 
+// Document format preferences (ADR 017). null on the Workspace = "ask me when unsure":
+// anything that could be read two ways is flagged for review instead of guessed.
+enum DateOrder {
+  DMY // 05/04/2026 = 5 April
+  MDY // 05/04/2026 = May 4
+}
+
+enum DateFormat {
+  ISO // 2026-04-05
+  DMY // 05/04/2026
+  MDY // 04/05/2026
+}
+
+enum DecimalSeparator {
+  DOT // 1,234.56
+  COMMA // 1.234,56
+}
+
 // WebhookEventType — only final states are valid webhook filters
 // PENDING and PROCESSING are transient and can never meaningfully trigger delivery
 enum WebhookEventType {
@@ -115,6 +133,12 @@ model Workspace {
   // as the "already granted" guard and the source for the daily grant cap. null = never granted.
   trialGrantedAt            DateTime?
 
+  // Document format preferences (ADR 017): how documents print dates and amounts, and how
+  // extracted dates are saved. null order/separator = not set: ambiguous values go to review.
+  dateOrder        DateOrder?
+  dateFormat       DateFormat        @default(ISO)
+  decimalSeparator DecimalSeparator?
+
   plan         Plan              @relation(fields: [planId], references: [id])
   users        User[]
   templates    Template[]
@@ -167,6 +191,8 @@ model Template {
   isActive         Boolean  @default(true)
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
+  // Business checks turned off for this template, e.g. {"disabled": ["totals_mismatch"]} (ADR 017).
+  checkSettings    Json?
 
   workspace    Workspace              @relation(fields: [workspaceId], references: [id])
   documentLogs DocumentLog[]
@@ -204,6 +230,17 @@ model DocumentLog {
   // Null for documents that never reached the AI (no key, no template) and rows from before this was recorded.
   apiKeySource     ApiKeySource?
   modelUsed        String?
+  // Business-check results [{code, severity, field, message, original?}]; any warning means
+  // NEEDS_REVIEW (ADR 017). null for documents processed before checks existed.
+  checks           Json?
+  // Hash of normalised vendor + document number + total, for duplicate detection (ADR 017).
+  fingerprint      String?
+  // Storage key of the uploaded original (ADR 018); never a URL. null = no file, or deleted.
+  fileKey          String?
+  // When the original (file and rawInput) is deleted by the purge job (ADR 018).
+  originalExpiresAt DateTime?
+  // Set when the original was deleted, so the viewer can say so instead of showing nothing.
+  originalDeletedAt DateTime?
   createdAt        DateTime         @default(now())
 
   workspace         Workspace             @relation(fields: [workspaceId], references: [id])
@@ -217,6 +254,8 @@ model DocumentLog {
   @@index([workspaceId, status])
   @@index([workspaceId, templateId])
   @@index([workspaceId, source])
+  @@index([workspaceId, fingerprint])
+  @@index([originalExpiresAt])
 }
 
 // -----------------------------------------------------------------------------

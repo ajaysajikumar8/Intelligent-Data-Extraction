@@ -1,7 +1,9 @@
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator, computed_field
+
+from app.core import field_spec
 
 
 # ==============================================================================
@@ -106,6 +108,10 @@ class WorkspaceResponse(BaseModel):
     allowPlatformFallback: bool = False
     trialExtractionsRemaining: int = 0
     geminiApiKey: str | None = Field(default=None, exclude=True)
+    # Document format preferences (ADR 017); null order/separator = "ask me when unsure".
+    dateOrder: Literal["DMY", "MDY"] | None = None
+    dateFormat: Literal["ISO", "DMY", "MDY"] = "ISO"
+    decimalSeparator: Literal["DOT", "COMMA"] | None = None
 
     @computed_field  # type: ignore[misc]
     @property
@@ -134,6 +140,18 @@ class GeminiKeyUpdateResponse(BaseModel):
 
 class PlatformFallbackUpdate(BaseModel):
     enabled: bool
+
+
+class WorkspacePreferencesUpdate(BaseModel):
+    """
+    Document format preferences (ADR 017). Only the fields sent are changed; send null for
+    dateOrder / decimalSeparator to go back to "ask me when unsure".
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    dateOrder: Literal["DMY", "MDY"] | None = None
+    dateFormat: Literal["ISO", "DMY", "MDY"] | None = None
+    decimalSeparator: Literal["DOT", "COMMA"] | None = None
 
 
 # ==============================================================================
@@ -221,6 +239,11 @@ class TemplateCreate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     schema_: dict[str, Any] = Field(..., alias="schema", description="Target JSON schema dict for extraction target")
 
+    @model_validator(mode="after")
+    def check_field_specs(self) -> "TemplateCreate":
+        _raise_on_spec_errors(self.schema_)
+        return self
+
 
 class TemplateUpdate(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -229,6 +252,19 @@ class TemplateUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     isActive: bool | None = None
+
+    @model_validator(mode="after")
+    def check_field_specs(self) -> "TemplateUpdate":
+        if self.schema_ is not None:
+            _raise_on_spec_errors(self.schema_)
+        return self
+
+
+def _raise_on_spec_errors(schema: dict[str, Any]) -> None:
+    """Field-builder specs must be well formed; legacy type strings are not checked (ADR 016)."""
+    errors = field_spec.validate_schema(schema)
+    if errors:
+        raise ValueError(" ".join(errors))
 
 
 class TemplateResponse(BaseModel):
@@ -249,6 +285,27 @@ class TemplateResponse(BaseModel):
     def fieldCount(self) -> int:
         """Dynamically derived top-level key count in extraction schema."""
         return len(self.extractionSchema.keys()) if isinstance(self.extractionSchema, dict) else 0
+
+
+class TableColumn(BaseModel):
+    key: str
+    label: str
+    type: str
+
+
+class TableRow(BaseModel):
+    documentId: str
+    fileName: str | None = None
+    status: str
+    createdAt: str
+    values: dict[str, Any]
+
+
+class TemplateRowsResponse(BaseModel):
+    """A template's extractions as a table (see services/tabular.py)."""
+    columns: list[TableColumn]
+    rows: list[TableRow]
+    total: int  # documents (not rows) matching the filters
 
 
 # ==============================================================================
@@ -291,7 +348,24 @@ class DocumentLogResponse(BaseModel):
     progress: dict[str, Any] | None = None
     apiKeySource: ApiKeySource | None = None
     modelUsed: str | None = None
+    # Business checks (ADR 017): [{code, severity, field, message, original?, options?, relatedDocumentId?}]
+    checks: list[dict[str, Any]] | None = None
+    # Original document lifecycle (ADR 018). The storage key itself is never exposed: only
+    # `hasFile`, True while the uploaded original can be fetched from GET /logs/{id}/file.
+    hasFile: bool = False
+    originalExpiresAt: datetime | None = None
+    originalDeletedAt: datetime | None = None
     createdAt: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_has_file(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            return data if "hasFile" in data else {**data, "hasFile": data.get("fileKey") is not None}
+        # A Prisma model (from_attributes): copy the declared fields, derive hasFile from fileKey.
+        values = {name: getattr(data, name) for name in cls.model_fields if hasattr(data, name)}
+        values["hasFile"] = getattr(data, "fileKey", None) is not None
+        return values
 
 
 # ==============================================================================

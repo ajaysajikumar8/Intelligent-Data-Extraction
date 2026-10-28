@@ -37,9 +37,11 @@ from prisma.models import DocumentLog, Template
 from prisma.fields import Json
 
 from app.core.db import db
+from app.core import field_spec
 from app.core.config import get_settings
-from app.services import failures
+from app.services import business_checks, failures, retention
 from app.services import gemini_service
+from app.services.formats import Formats
 from app.services import webhook_dispatcher
 
 logger = logging.getLogger("app.services.pipeline")
@@ -53,17 +55,6 @@ _MAX_ATTEMPTS = 3
 _RETRY_BASE_DELAY_S = 5.0
 _CALL_TIMEOUT_S = 60.0
 
-# ---------------------------------------------------------------------------
-# Type alias for the dynamic Pydantic field map
-# ---------------------------------------------------------------------------
-_PRISMA_TYPE_MAP: dict[str, Any] = {
-    "string": (str | None, None),
-    "number": (float | None, None),
-    "integer": (int | None, None),
-    "boolean": (bool | None, None),
-    "array": (list | None, None),
-    "object": (dict | None, None),
-}
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +127,7 @@ async def run(
     )
 
     try:
+        prefs = await _workspace_formats(workspace_id)
         matched_template: Template | None = None
 
         if target_template_id:
@@ -223,10 +215,11 @@ async def run(
         # ------------------------------------------------------------------ #
         # Stage 3: Pydantic Validation
         # ------------------------------------------------------------------ #
-        extracted_data, confidence_scores, validation_errors = _validate(
+        extracted_data, confidence_scores, validation_errors, checks = _validate(
             doc_log_id=doc_log_id,
             template=matched_template,
             raw_json_str=raw_json_str,
+            prefs=prefs,
         )
 
         if validation_errors:
@@ -248,12 +241,31 @@ async def run(
                 **_usage(router),
             )
 
+        # Business checks (ADR 017): totals, credit-note sign, duplicates. Any warning → review.
+        assert extracted_data is not None
+        schema = matched_template.extractionSchema  # type: ignore[attr-defined]
+        disabled = business_checks.disabled_checks(getattr(matched_template, "checkSettings", None))
+        extracted_data, rule_checks = business_checks.verify(schema, extracted_data, disabled)
+        checks += rule_checks
+        fingerprint = business_checks.fingerprint(schema, extracted_data)
+        if fingerprint and "duplicate_document" not in disabled:
+            checks += await _duplicate_checks(doc_log_id, workspace_id, schema, fingerprint)
+
+        # A field the template marks required but the AI left empty needs a human: flag it Low
+        # so the review screen puts it first.
+        missing = [f for f in field_spec.required_fields(matched_template.extractionSchema)  # type: ignore[attr-defined]
+                   if extracted_data.get(f) in (None, "", [])]
+        if missing:
+            confidence_scores = {**(confidence_scores or {}), **{f: "Low" for f in missing}}
+
         # Check confidence scores to determine status
         final_status = "SUCCESS"
         if confidence_scores:
             has_low_confidence = any(score in ["Low", "Medium"] for score in confidence_scores.values())
             if has_low_confidence:
                 final_status = "NEEDS_REVIEW"
+        if business_checks.has_warnings(checks):
+            final_status = "NEEDS_REVIEW"
 
         logger.info("[%s] Extraction complete, status: %s", doc_log_id, final_status)
         return await _finish(
@@ -262,6 +274,8 @@ async def run(
             final_status,
             extractedJson=Json(extracted_data),  # type: ignore[arg-type]
             confidenceScores=Json(confidence_scores if confidence_scores else None),  # type: ignore[arg-type]
+            checks=Json([c.to_json() for c in checks]),  # type: ignore[arg-type]
+            fingerprint=fingerprint,
             **_usage(router),
         )
 
@@ -385,8 +399,10 @@ async def _with_retries(
     """
     Run `call(model)`, retrying transient provider errors (5xx / network / per-call
     timeout) with exponential backoff and jitter, and recording each retry in the
-    document's live progress. Non-transient errors — including quota (429), which
-    `_call_with_fallback` handles by switching keys — propagate immediately.
+    document's live progress. A short rate limit (429 with a RetryInfo delay of at most
+    30 s, not a daily quota) is waited out on the same model. Other errors, including
+    daily quota exhaustion, which `_call_with_fallback` handles by switching keys,
+    propagate immediately.
 
     Backup model: the first attempt uses the configured primary model. After it
     fails transiently, the remaining attempts (and later stages of the same job) use
@@ -405,6 +421,18 @@ async def _with_retries(
                 logger.info("[%s] %s completed on backup model '%s'", doc_log_id, stage, model)
             return result
         except Exception as exc:
+            # A short rate limit (per-minute quota): wait as long as Google asks, same model.
+            wait = failures.rate_limit_retry_delay(exc)
+            if wait is not None and attempt < _MAX_ATTEMPTS:
+                await _set_progress(
+                    doc_log_id, stage, attempt + 1, failures.FailureCode.RATE_LIMITED.value, router.use_backup,
+                )
+                logger.warning(
+                    "[%s] Rate limited (attempt %d/%d), retrying in %.1fs as the provider asked",
+                    doc_log_id, attempt, _MAX_ATTEMPTS, wait,
+                )
+                await asyncio.sleep(wait + random.uniform(0, 1))
+                continue
             if failures.is_transient(exc):
                 last_transient = exc
                 router.use_backup = router.backup is not None  # this model is busy: try the backup next
@@ -539,7 +567,7 @@ async def _extract(
     Returns a raw JSON string.
     """
     schema = template.extractionSchema  # type: ignore[attr-defined]
-    schema_str = json.dumps(schema, indent=2)
+    schema_str = json.dumps(field_spec.to_prompt(schema), indent=2)
 
     # Fetch up to 3 recent corrections for this exact template version
     corrections = await db.extractioncorrection.find_many(
@@ -615,14 +643,18 @@ def _validate(
     doc_log_id: str,
     template: Template,
     raw_json_str: str,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict] | None]:
+    prefs: Formats = Formats(),
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict] | None, list[business_checks.Check]]:
     """
     Parse and validate the raw JSON string from Stage 2 using a dynamically
     built Pydantic model derived from the template's extractionSchema.
 
+    Printed dates and amounts in field-builder fields are read first, using the workspace's
+    format preferences (business_checks.normalise); anything ambiguous becomes a check.
+
     Returns:
-        (validated_data, confidence_scores, None)      on success
-        (None, None, list_of_error_dicts)              on failure
+        (validated_data, confidence_scores, None, checks)      on success
+        (None, None, list_of_error_dicts, [])                  on failure
     """
     # Step 1: Parse JSON
     try:
@@ -635,7 +667,7 @@ def _validate(
             ).strip()
         parsed: dict[str, Any] = json.loads(cleaned)
     except json.JSONDecodeError as exc:
-        return None, None, [{"type": "json_parse_error", "message": str(exc)}]
+        return None, None, [{"type": "json_parse_error", "message": str(exc)}], []
 
     # Step 1.5: Split the sidecar object
     extracted_data = parsed.get("extracted_data")
@@ -647,61 +679,42 @@ def _validate(
         confidence_scores = {}
 
     if not isinstance(extracted_data, dict):
-        return None, None, [{"type": "validation_error", "message": "extracted_data must be an object"}]
+        return None, None, [{"type": "validation_error", "message": "extracted_data must be an object"}], []
 
-    # Step 2: Build dynamic Pydantic model from schema
+    # Steps 2–3: read printed dates/amounts, then validate against a model built from the schema
     schema = template.extractionSchema  # type: ignore[attr-defined]
-    if not isinstance(schema, dict):
-        return extracted_data, confidence_scores, None  # Can't validate further — return as-is
-
-    field_definitions: dict[str, Any] = {}
-    for field_name, field_type in schema.items():
-        field_type_str = str(field_type).lower()
-        field_definitions[field_name] = _PRISMA_TYPE_MAP.get(
-            field_type_str, (Any | None, None)
-        )
-
-    if not field_definitions:
-        return extracted_data, confidence_scores, None
-
-    DynamicModel = create_model("DynamicExtractionModel", **field_definitions)  # type: ignore[call-overload]
-
-    # Step 3: Validate
-    try:
-        validated = DynamicModel(**extracted_data)
-        return validated.model_dump(), confidence_scores, None
-    except ValidationError as exc:
-        errors = [
-            {"field": e["loc"][0] if e["loc"] else "unknown", "message": e["msg"]}
-            for e in exc.errors()
-        ]
-        return None, None, errors
+    extracted_data, checks = business_checks.normalise(schema, extracted_data, prefs)
+    validated, errors = _validate_against_schema(schema, extracted_data)
+    if errors:
+        return None, None, errors, []
+    return validated, confidence_scores, None, checks
 
 
 def validate_correction(template: Template | None, corrected_data: dict[str, Any]) -> tuple[dict[str, Any] | None, list[dict] | None]:
     """Validate a human-provided correction against the template schema."""
     if not template:
         return corrected_data, None
-        
-    schema = template.extractionSchema  # type: ignore[attr-defined]
-    if not isinstance(schema, dict):
-        return corrected_data, None
+    return _validate_against_schema(template.extractionSchema, corrected_data)  # type: ignore[attr-defined]
 
-    field_definitions: dict[str, Any] = {}
-    for field_name, field_type in schema.items():
-        field_type_str = str(field_type).lower()
-        field_definitions[field_name] = _PRISMA_TYPE_MAP.get(
-            field_type_str, (Any | None, None)
-        )
 
-    if not field_definitions:
-        return corrected_data, None
+def _validate_against_schema(
+    schema: Any, data: dict[str, Any]
+) -> tuple[dict[str, Any] | None, list[dict] | None]:
+    """
+    Validate `data` with a Pydantic model built from the template schema (see core/field_spec.py).
+    Every field is optional; legacy type strings validate exactly as before. Printed dates and
+    amounts in field-builder fields are read beforehand by business_checks.normalise().
+    """
+    if not isinstance(schema, dict) or not schema:
+        return data, None  # Can't validate further: return as-is
 
+    field_definitions: dict[str, Any] = {
+        name: (field_spec.python_type(value) | None, None) for name, value in schema.items()
+    }
     DynamicModel = create_model("DynamicExtractionModel", **field_definitions)  # type: ignore[call-overload]
 
     try:
-        validated = DynamicModel(**corrected_data)
-        return validated.model_dump(), None
+        return DynamicModel(**data).model_dump(), None
     except ValidationError as exc:
         errors = [
             {"field": e["loc"][0] if e["loc"] else "unknown", "message": e["msg"]}
@@ -722,12 +735,14 @@ async def _finish(
 ) -> DocumentLog:
     """
     Single exit point for every terminal state: persist the final status and
-    result fields, then fire the outbound webhook dispatch.
+    result fields (including when the original expires, ADR 018), then fire the
+    outbound webhook dispatch.
     """
     final_log = await db.documentlog.update(
         where={"id": doc_log_id},
         data={
             "status": status,
+            "originalExpiresAt": await _original_expiry(doc_log_id, status),
             "processingMs": int((time.monotonic() - start_ms) * 1000),
             "progress": Json(None),  # terminal: nothing left in flight  # type: ignore[arg-type]
             **data,
@@ -750,9 +765,57 @@ async def fail_document(doc_log_id: str, failure: failures.Failure) -> None:
             "status": "FAILED",
             "validationErrors": Json(failure.to_json()),  # type: ignore[arg-type]
             "progress": Json(None),  # type: ignore[arg-type]
+            "originalExpiresAt": await _original_expiry(doc_log_id, "FAILED"),
         },
     )
     if updated:
         final_log = await db.documentlog.find_unique(where={"id": doc_log_id})
         if final_log:
             asyncio.create_task(webhook_dispatcher.dispatch(final_log))
+
+
+# ---------------------------------------------------------------------------
+# Helpers — format preferences, duplicates, original expiry
+# ---------------------------------------------------------------------------
+
+async def _workspace_formats(workspace_id: str) -> Formats:
+    """The workspace's document format preferences (ADR 017); defaults if it can't be read."""
+    ws = await db.workspace.find_unique(where={"id": workspace_id})
+    if ws is None:
+        return Formats()
+    return workspace_formats(ws)
+
+
+def workspace_formats(ws: Any) -> Formats:
+    def val(v: Any) -> Any:
+        return getattr(v, "value", v)
+    return Formats(
+        date_order=val(getattr(ws, "dateOrder", None)),
+        date_format=val(getattr(ws, "dateFormat", None)) or "ISO",
+        decimal_separator=val(getattr(ws, "decimalSeparator", None)),
+    )
+
+
+async def _duplicate_checks(
+    doc_log_id: str, workspace_id: str, schema: Any, fingerprint: str
+) -> list[business_checks.Check]:
+    """A warning when an earlier finished document has the same fingerprint (warning only: races are fine)."""
+    earlier = await db.documentlog.find_first(
+        where={
+            "workspaceId": workspace_id,
+            "fingerprint": fingerprint,
+            "id": {"not": doc_log_id},
+            "status": {"in": ["SUCCESS", "NEEDS_REVIEW"]},  # type: ignore[typeddict-item]
+        },
+        order={"createdAt": "asc"},
+    )
+    if earlier is None:
+        return []
+    number_field = next((f.name for f in field_spec.parse(schema) if f.role == "document_number"), None)
+    return [business_checks.duplicate_check(number_field, earlier.id, earlier.createdAt.date())]
+
+
+async def _original_expiry(doc_log_id: str, status: str) -> Any:
+    """When this document's original should be deleted, given its new status (ADR 018)."""
+    current = await db.documentlog.find_unique(where={"id": doc_log_id})
+    return retention.expiry_for(status, current.originalExpiresAt if current else None)
