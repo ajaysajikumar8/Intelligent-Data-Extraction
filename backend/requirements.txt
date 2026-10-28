@@ -34,6 +34,12 @@ cryptography==43.0.3
 # HTTP Client (for webhook dispatcher — Phase 6)
 httpx==0.28.0
 
+# Excel (.xlsx) export of results tables
+openpyxl==3.1.5
+
+# Original-document storage on S3-compatible services (Cloudflare R2, Backblaze B2, MinIO, AWS S3)
+boto3==1.40.61
+
 # Testing
 pytest==8.3.3
 pytest-asyncio==0.24.0

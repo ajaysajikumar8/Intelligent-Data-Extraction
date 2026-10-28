@@ -1,6 +1,7 @@
 import logging
 import os
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -8,6 +9,8 @@ from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger("app.core.config")
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 # Required at runtime — missing or blank values make every request fail in
 # confusing ways downstream (DB connect errors, Gemini 401s, etc). Checked
@@ -102,6 +105,21 @@ class Settings(BaseSettings):
     # startup. 0 keeps them forever.
     # ------------------------------------------------------------------ #
     ACTIVITY_RETENTION_DAYS: int = Field(default=365, ge=0)
+
+    # ------------------------------------------------------------------ #
+    # Original-document storage (ADR 018). "local" = a directory on disk (development only: hosted
+    # platforms have ephemeral disks, so production refuses it). "s3" = any S3-compatible bucket
+    # (Cloudflare R2, Backblaze B2, MinIO, AWS S3). The bucket must be private.
+    # ------------------------------------------------------------------ #
+    STORAGE_BACKEND: Literal["local", "s3"] = "local"
+    STORAGE_LOCAL_DIR: str = str(_BACKEND_DIR / "storage")
+    S3_ENDPOINT_URL: str | None = None  # e.g. https://<account-id>.r2.cloudflarestorage.com; unset for AWS S3
+    S3_BUCKET: str | None = None
+    S3_REGION: str = "auto"  # "auto" for R2; the bucket's region elsewhere
+    S3_ACCESS_KEY_ID: str | None = None
+    S3_SECRET_ACCESS_KEY: str | None = None
+    # Optional ServerSideEncryption header (AWS S3: "AES256"). R2/B2 encrypt at rest without it.
+    S3_SERVER_SIDE_ENCRYPTION: str | None = None
 
     # ------------------------------------------------------------------ #
     # Encryption — Fernet key for encrypting BYOAK Gemini keys at rest
@@ -245,6 +263,22 @@ def production_problems(s: "Settings") -> tuple[list[str], list[str]]:
         errors.append("RESEND_API_KEY is not set: verification emails would only be logged, so nobody could verify or get trial credits.")
     elif "resend.dev" in s.EMAIL_FROM.lower():
         errors.append("EMAIL_FROM uses Resend's shared test sender, which only delivers to your own address. Use a verified domain.")
+
+    if s.STORAGE_BACKEND == "local":
+        errors.append(
+            "STORAGE_BACKEND is 'local': hosted platforms have ephemeral disks, so uploaded originals would be lost. "
+            "Use 's3' with an S3-compatible bucket (R2, B2, S3)."
+        )
+    else:
+        missing = [
+            name
+            for name in ("S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY")
+            if not (getattr(s, name) or "").strip()
+        ]
+        if missing:
+            errors.append(f"STORAGE_BACKEND is 's3' but {', '.join(missing)} is not set.")
+        if s.S3_ENDPOINT_URL and not s.S3_ENDPOINT_URL.lower().startswith("https://"):
+            errors.append("S3_ENDPOINT_URL must use https.")
 
     if s.TRUSTED_PROXY_HOPS == 0:
         warnings.append(

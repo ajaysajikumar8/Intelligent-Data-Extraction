@@ -36,7 +36,7 @@ from app.core.config import get_settings
 from app.core.db import db
 from app.core.utils import validate_and_read_file
 from app.models.schemas import DocumentLogResponse, ExtractionStatus, Source
-from app.services import extraction_queue
+from app.services import extraction_queue, storage
 
 logger = logging.getLogger("app.api.ingest")
 router = APIRouter()
@@ -228,6 +228,13 @@ async def ingest(
         create_data["user"] = {"connect": {"id": current_user.id}}
 
     doc_log = await db.documentlog.create(data=create_data)  # type: ignore[arg-type]
+
+    # Keep the original for the side-by-side view and file retries (ADR 018). A storage failure only
+    # loses those, so it never fails the ingest: extraction runs from the in-memory bytes.
+    if file_bytes is not None and content_type:
+        file_key = await storage.save_original(workspace.id, doc_log.id, file_bytes, content_type)
+        if file_key:
+            doc_log = await db.documentlog.update(where={"id": doc_log.id}, data={"fileKey": file_key}) or doc_log
 
     logger.info(
         "Ingest [%s/%s] started — doc_log: %s, workspace: %s",
