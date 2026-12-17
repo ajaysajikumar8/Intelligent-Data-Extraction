@@ -115,6 +115,39 @@ def is_transient(exc: BaseException) -> bool:
     return isinstance(exc, (httpx.TransportError, asyncio.TimeoutError))
 
 
+# A rate limit is only worth waiting out when Google says it clears soon: per-minute limits
+# come with a RetryInfo delay of a few seconds. Daily quotas and long delays fail fast instead.
+MAX_RATE_LIMIT_WAIT_S = 30.0
+
+
+def rate_limit_retry_delay(exc: BaseException) -> float | None:
+    """
+    Seconds to wait before retrying a 429, from Google's RetryInfo, or None when waiting
+    won't help (no delay given, a per-day quota, or longer than MAX_RATE_LIMIT_WAIT_S).
+    """
+    if not isinstance(exc, genai_errors.APIError) or exc.code != 429:
+        return None
+    body = exc.details if isinstance(exc.details, dict) else {}
+    error = body.get("error", body)
+    details = error.get("details") if isinstance(error, dict) else None
+    delay: float | None = None
+    for item in details if isinstance(details, list) else []:
+        if not isinstance(item, dict):
+            continue
+        for violation in item.get("violations") or []:
+            if "perday" in str(violation.get("quotaId", "")).lower():
+                return None  # daily quota: nothing clears in seconds
+        raw = item.get("retryDelay")
+        if isinstance(raw, str) and raw.endswith("s"):
+            try:
+                delay = float(raw[:-1])
+            except ValueError:
+                pass
+    if delay is None or delay < 0 or delay > MAX_RATE_LIMIT_WAIT_S:
+        return None
+    return delay
+
+
 def classify(exc: BaseException) -> Failure:
     """Map any exception to a user-safe Failure. Never exposes `str(exc)`."""
     if isinstance(exc, gemini_service.EmptyGeminiResponse):

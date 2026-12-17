@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom'
 import { Download, ExternalLink } from 'lucide-react'
 import { BATCH_CONCURRENCY, type BatchItem } from '../../hooks/useBatchSubmit'
 import { describeFailure } from '../../lib/failure'
+import { RETENTION_COPY } from '../../lib/originals'
 import { exportLogsAsCsv, exportLogsAsJson } from '../../lib/export'
 import { StatusBadge } from './Badge'
 import { Button } from './Button'
@@ -63,6 +64,8 @@ export function BatchPanel({ items, running, onCancel, onReset }: BatchPanelProp
           )}
         </div>
       </div>
+
+      <p className={styles.note}>{RETENTION_COPY}</p>
 
       {running && (
         <p className={styles.note}>

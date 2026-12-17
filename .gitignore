@@ -44,3 +44,6 @@ prisma/dev.db-journal
 
 # OS generated files
 Thumbs.db
+
+# Uploaded originals in local development (STORAGE_BACKEND=local)
+backend/storage/

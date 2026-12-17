@@ -23,6 +23,11 @@ def _settings(**overrides: object) -> Settings:
         "RESEND_API_KEY": "re_live_key",
         "EMAIL_FROM": "App <noreply@example.com>",
         "TRUSTED_PROXY_HOPS": 1,
+        "STORAGE_BACKEND": "s3",
+        "S3_ENDPOINT_URL": "https://account.r2.cloudflarestorage.com",
+        "S3_BUCKET": "originals",
+        "S3_ACCESS_KEY_ID": "key-id",
+        "S3_SECRET_ACCESS_KEY": "key-secret",
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
@@ -45,6 +50,10 @@ def test_valid_production_config_starts():
         ({"API_BASE_URL": "http://api.example.com"}, "API_BASE_URL must use https"),
         ({"RESEND_API_KEY": None}, "RESEND_API_KEY"),
         ({"EMAIL_FROM": "App <onboarding@resend.dev>"}, "EMAIL_FROM"),
+        ({"STORAGE_BACKEND": "local"}, "ephemeral disks"),
+        ({"S3_BUCKET": None}, "S3_BUCKET"),
+        ({"S3_SECRET_ACCESS_KEY": ""}, "S3_SECRET_ACCESS_KEY"),
+        ({"S3_ENDPOINT_URL": "http://minio.internal:9000"}, "S3_ENDPOINT_URL must use https"),
     ],
 )
 def test_unsafe_production_config_is_refused(overrides: dict, expected: str):

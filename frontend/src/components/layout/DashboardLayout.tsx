@@ -3,6 +3,7 @@ import { Outlet, useLocation } from 'react-router-dom'
 import { Menu, Zap } from 'lucide-react'
 import { Sidebar } from './Sidebar'
 import { VerifyEmailBanner } from './VerifyEmailBanner'
+import { ExpiringBanner } from '../ExpiringBanner'
 import { BatchProvider } from '../../contexts/BatchContext'
 import { useMediaQuery } from '../../hooks/useMediaQuery'
 import { APP_NAME } from '../../lib/brand'
@@ -57,6 +58,7 @@ export function DashboardLayout() {
 
         <main className={styles.main}>
           <VerifyEmailBanner />
+          <ExpiringBanner />
           <div className={styles.content}>
             <Outlet />
           </div>

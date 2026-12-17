@@ -7,6 +7,7 @@ import type { DocumentLogResponse, TemplateResponse, WorkspaceResponse } from '.
 import { StatusBadge, SourceBadge } from '../components/ui/Badge'
 import { SkeletonCard, SkeletonRow } from '../components/ui/Skeleton'
 import { FirstRunChecklist } from '../components/FirstRunChecklist'
+import { ReviewAccuracy } from '../components/ReviewAccuracy'
 import styles from './Dashboard.module.css'
 
 interface Stat {
@@ -88,6 +89,8 @@ export function Dashboard() {
               </div>
             ))}
       </div>
+
+      {!loading && logs.length > 0 && <ReviewAccuracy />}
 
       {/* Recent activity */}
       <div className={styles.section}>

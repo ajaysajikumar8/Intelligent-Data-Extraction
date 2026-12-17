@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
-import { Bot, Copy, KeyRound, RefreshCw, Shield, Users, Webhook } from 'lucide-react'
+import { useEffect, useState, type KeyboardEvent } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { Bot, Calendar, Copy, KeyRound, Palette, RefreshCw, Shield, Users, Webhook } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { workspaces, webhooks } from '../lib/api'
 import { getUser, getWorkspace, setWorkspace } from '../lib/auth'
@@ -9,9 +10,29 @@ import { Input } from '../components/ui/Input'
 import { Badge } from '../components/ui/Badge'
 import { ThemeSelector } from '../components/ui/ThemeSelector'
 import { Skeleton } from '../components/ui/Skeleton'
+import { DocumentFormatsForm } from '../components/DocumentFormatsForm'
 import styles from './Settings.module.css'
 
+type Tab = 'preferences' | 'workspace'
+
+const TABS: { id: Tab; label: string }[] = [
+  { id: 'preferences', label: 'Preferences' },
+  { id: 'workspace', label: 'Workspace & developers' },
+]
+
 export function Settings() {
+  // The tab lives in the URL hash so a link (or a refresh) lands on the same tab.
+  const { hash } = useLocation()
+  const navigate = useNavigate()
+  const tab: Tab = hash === '#workspace' ? 'workspace' : 'preferences'
+  const selectTab = (next: Tab) => navigate({ hash: `#${next}` }, { replace: true })
+  const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
+    e.preventDefault()
+    selectTab(tab === 'preferences' ? 'workspace' : 'preferences')
+    document.getElementById(`settings-tab-${tab === 'preferences' ? 'workspace' : 'preferences'}`)?.focus()
+  }
+
   const user = getUser()
   const [ws, setWs] = useState<WorkspaceResponse | null>(getWorkspace())
   const [members, setMembers] = useState<WorkspaceMember[]>([])
@@ -157,10 +178,42 @@ export function Settings() {
         <p className={styles.sub}>Manage your workspace, API access, and preferences.</p>
       </div>
 
+      <div className={styles.tabs} role="tablist" aria-label="Settings sections">
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            id={`settings-tab-${t.id}`}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            aria-controls={`settings-panel-${t.id}`}
+            tabIndex={tab === t.id ? 0 : -1}
+            className={styles.tab}
+            onClick={() => selectTab(t.id)}
+            onKeyDown={onTabKeyDown}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'preferences' && (
+        <div id="settings-panel-preferences" role="tabpanel" aria-labelledby="settings-tab-preferences" className={styles.panel}>
+          {/* Document formats */}
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <Calendar size={18} />
+              <h2 className={styles.sectionTitle}>Document formats</h2>
+            </div>
+            <div className={styles.card}>
+              <DocumentFormatsForm />
+            </div>
+          </section>
+
       {/* Appearance */}
       <section className={styles.section}>
         <div className={styles.sectionHeader}>
-          <Shield size={18} />
+          <Palette size={18} />
           <h2 className={styles.sectionTitle}>Appearance</h2>
         </div>
         <div className={styles.card}>
@@ -173,7 +226,11 @@ export function Settings() {
           </div>
         </div>
       </section>
+        </div>
+      )}
 
+      {tab === 'workspace' && (
+        <div id="settings-panel-workspace" role="tabpanel" aria-labelledby="settings-tab-workspace" className={styles.panel}>
       {/* Workspace */}
       <section className={styles.section}>
         <div className={styles.sectionHeader}>
@@ -410,6 +467,8 @@ export function Settings() {
           </table>
         </div>
       </section>
+        </div>
+      )}
     </div>
   )
 }

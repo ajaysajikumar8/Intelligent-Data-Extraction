@@ -17,17 +17,16 @@
 ## Open issues
 #13 upgrade flow (blocked on billing) · #17 re-ask AI · #19 durable worker · #20 egress rules (needs a host) · #23 Excel/Tally export · #25 CI check schema vs migrations.
 
-## Extraction-quality test (2026-10-25, live Gemini, 14 generated documents)
-14/14 routed correctly (non-documents → UNMATCHED), every field right, median 11 s/doc. Synthetic documents are easier than real scans: upper bound.
-Findings still to act on:
-1. The platform Gemini key is on a free tier (5 req/min, 20 req/day per model): needs a paid tier before launch. 429s are not retried although Google returns a 2–30 s `retryDelay`. `GEMINI_FALLBACK_MODEL` is unset and the configured primary model was overloaded while others worked.
-2. Dates are stored exactly as printed (`05/04/2026` is ambiguous): normalise to ISO.
-3. A credit note returns positive amounts and has no document-type field.
-4. Every field came back "High" confidence, so NEEDS_REVIEW never triggered: confidence is unproven; test messy/ambiguous documents.
-Test documents and scorer are not in the repo (could be added as a repeatable eval).
+## Extraction-quality test (2026-10-25, live Gemini, 14 synthetic docs)
+14/14 routed and extracted correctly, median 11 s/doc (upper bound: real scans are harder). Findings 2–3 (ambiguous dates, credit-note sign) fixed in Phase 2; 429 retry fixed in Phase 0. Still open: paid Gemini tier + `GEMINI_FALLBACK_MODEL`; confidence was always "High", so test messy documents (eval set not in repo yet).
 
 ## Before launch / known gaps
 - Needs a host + accounts: Resend domain and keys, production variables incl. `APP_ENV=production` and `TRUSTED_PROXY_HOPS=1`, `prisma migrate deploy && python -m app.db.seed` (prod needs the ActivityLog and key-source migrations), egress rules (#20), alerts.
 - Local only: `backend/.env` has relaxed signup limits (50/hour): remove before deploying. Dev DB holds many throwaway QA users and fake logs, plus a test workspace on the Pro plan (rollback: planId → free). Dev ports: backend 8005, frontend 5178.
 - Accepted gaps: Gmail `+alias` trial farming; rate limits and queue are per process (run one instance); unsent batch files and file retries need persisted uploads (#19); extraction concurrency (4) is global, so one workspace's batch can delay others (#19); no member/plan endpoints (nothing to audit yet); activity purge runs only at startup.
-- Not decided (not code): pricing/billing, target customer, 3–5 user interviews.
+- Not decided (not code): pricing/billing, target customer, 3–5 user interviews, product name (`lib/brand.ts` is a placeholder).
+- Positioning review (2026-10-26): generic "document → JSON" is commoditised; paying customers buy "document → finished record in my system, checked". Templates are authored and results are shown as raw JSON, which only suits developers. Candidate niches (bookkeepers/CA firms, distributor order entry, freight) all have competitors; pick one by interview access, then validate before building.
+- Usability plan (2026-10-27): `docs/implementation-plan.md` (phases 0–4, current JSON/API stays, retention rules decided there).
+- Phases 1 + 2 + Phase 0 code done (2026-10-28, branch `feat/phase-1-usability`, committed d51408f..11a4895, not pushed) → ADR 016 (field spec/builder, results + xlsx), 017 (checks + format preferences), 018 (originals storage + expiry). Migration `20261027182446_phase2_checks_formats_originals` applied to the local DB only. 277 backend tests pass; UI checked in headless Chromium (desktop + 375px). `npm run lint` can't run (eslint missing). Still open: pdf.js for mobile PDFs, eval set.
+- Phase 3 + correction stats done and e2e-tested (2026-10-28) → ADR 019. `POST /templates/suggest` (stores nothing, 1 trial credit refunded on failure, 10/h) + Templates "From a sample"; `GET /logs/review-stats` + Overview "How often is it right?" panel (reads review activity entries: keep the activity log ≥ 30 days).
+- Configured `GEMINI_MODEL` hung on 2026-10-28 (`gemini-flash-latest` 503); tests used `gemini-flash-lite-latest` via a process-level override. Change the model or set `GEMINI_FALLBACK_MODEL` in backend/.env (user's call).

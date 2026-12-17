@@ -11,6 +11,7 @@ startup when `APP_ENV=production`.
 - [ ] Verify a sending domain in Resend (SPF/DKIM), then set `RESEND_API_KEY` and `EMAIL_FROM` *(you)*. Without them nobody can
       verify an email, so nobody gets trial credits.
 - [ ] Set `TRUSTED_PROXY_HOPS=1` on Render/Railway (the number of reverse proxies in front of the app).
+- [ ] Create a private R2/S3 bucket with a 31-day lifecycle rule and set the `S3_*` variables ([file storage](#file-storage-r2s3)) *(you)*.
 - [ ] Run `prisma migrate deploy && python -m app.db.seed` against the production database, with a snapshot taken first ([database migrations](#database-migrations)) *(you)*.
 - [ ] Restrict outbound traffic from the API service ([egress restrictions](#egress-restrictions-ssrf-defence-in-depth), issue #20) *(you)*.
 - [ ] Set up [monitoring and alerts](#monitoring-and-alerts) *(you)*.
@@ -65,6 +66,10 @@ Names only: never put values in this repo. Set them in the platform dashboard.
 | `TRIAL_EXTRACTIONS`, `TRIAL_DAILY_GRANT_CAP` | no | Your free-trial spend: at most `TRIAL_DAILY_GRANT_CAP` workspaces per day get `TRIAL_EXTRACTIONS` credits each; one credit is one document (about two Gemini calls). |
 | `GEMINI_FALLBACK_MODEL` | no | See above. |
 | `ACTIVITY_RETENTION_DAYS` | no | Days to keep [activity log](adr/015-activity-log.md) entries (default `365`, `0` = forever). Deleted at startup. |
+| `STORAGE_BACKEND` | yes | `s3`. `local` is refused in production (ephemeral disks). See [file storage](#file-storage-r2s3). |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | yes | A private bucket and a key scoped to that bucket only. |
+| `S3_ENDPOINT_URL`, `S3_REGION` | R2/B2/MinIO | R2: `https://<account-id>.r2.cloudflarestorage.com` and region `auto`. Unset endpoint = AWS S3. |
+| `S3_SERVER_SIDE_ENCRYPTION` | no | AWS S3 only, e.g. `AES256`. R2 and B2 always encrypt at rest. |
 | `VITE_API_BASE_URL` | frontend | Set at build time on the frontend service. |
 
 ### Production startup checks
@@ -72,11 +77,32 @@ Names only: never put values in this repo. Set them in the platform dashboard.
 With `APP_ENV=production`, `Settings` (`backend/app/core/config.py`, `production_problems`) refuses to start and lists **every** problem when:
 `ENCRYPTION_KEY` is missing or not a valid Fernet key; `SECRET_KEY` is a placeholder or under 32 characters; `GEMINI_API_KEY` is the example
 placeholder; `WEBHOOK_ALLOW_PRIVATE_HOSTS` is true; `FRONTEND_URL`/`API_BASE_URL` point at localhost or are not `https`; `RESEND_API_KEY`
-is unset or `EMAIL_FROM` uses Resend's shared test sender. It only **warns** (in the log) when `TRUSTED_PROXY_HOPS` is `0` or the signup
+is unset or `EMAIL_FROM` uses Resend's shared test sender; `STORAGE_BACKEND` is `local`, or `s3` without bucket/keys
+(or with a non-https `S3_ENDPOINT_URL`). It only **warns** (in the log) when `TRUSTED_PROXY_HOPS` is `0` or the signup
 limits are above their defaults. Messages never contain the values.
 
 If `APP_ENV` is *not* `production` but a hosted-platform variable (`RENDER`, `RAILWAY_ENVIRONMENT`, `FLY_APP_NAME`, `VERCEL`) is present,
 the app logs a warning that the checks were skipped. `GET /health` reports the active `environment`.
+
+## File storage (R2/S3)
+
+Uploaded originals (PDFs, images) are stored privately under `ws/{workspaceId}/{documentId}` and streamed only through
+`GET /api/v1/logs/{id}/file` after a workspace check; the bucket is never public and no URL is ever handed out
+(`backend/app/services/storage.py`, ADR 018). Any S3-compatible service works; **Cloudflare R2 is recommended** because it has
+no egress fees (every side-by-side view downloads the file) and encrypts at rest.
+
+1. Create a **private** bucket (no public access, no custom domain) *(you)*.
+2. Create an API token/key limited to *Object Read & Write* on that bucket only *(you)*.
+3. Set `STORAGE_BACKEND=s3`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, and for R2 `S3_ENDPOINT_URL` +
+   `S3_REGION=auto`.
+4. **Add a lifecycle rule deleting objects older than 31 days** *(you)*. The app deletes every original itself (24 hours after
+   SUCCESS, 30 days for NEEDS_REVIEW/FAILED, hourly purge job), so this rule should never fire: it is the safety net if the purge
+   job stops or a delete fails.
+
+The purge job and the daily reminder email (7 days before a flagged document's original is deleted) run inside the API process,
+hourly. Like the extraction queue that means **one instance**; a second instance would only duplicate work, not lose data.
+If storing a file fails, the upload still succeeds (extraction runs from memory); only the side-by-side view and retry are lost
+for that document, and a warning is logged.
 
 ## Database: migrations
 

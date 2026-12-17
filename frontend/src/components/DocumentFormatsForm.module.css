@@ -1,0 +1,37 @@
+.form { display: flex; flex-direction: column; gap: var(--space-5); }
+
+.group { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.legend { padding: 0; font-size: var(--text-base); font-weight: var(--font-medium); color: var(--color-text); margin-bottom: var(--space-1); }
+.groupHint { margin: 0; font-size: var(--text-sm); color: var(--color-text-muted); }
+
+/* One column on phones, three across once there is room. */
+.choices { display: grid; grid-template-columns: 1fr; gap: var(--space-2); }
+@media (min-width: 720px) {
+  .choices { grid-template-columns: repeat(3, 1fr); }
+}
+
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  min-height: 44px;
+  padding: var(--space-3);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.choice:hover { border-color: var(--color-accent); }
+.choice[data-checked='true'] { border-color: var(--color-accent); background: var(--color-accent-subtle); }
+.choice:has(.radio:focus-visible) { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+.group:disabled .choice { cursor: default; opacity: 0.75; }
+.group:disabled .choice:hover { border-color: var(--color-border); }
+.group:disabled .choice[data-checked='true']:hover { border-color: var(--color-accent); }
+
+.radio { width: 16px; height: 16px; margin-top: 2px; flex-shrink: 0; accent-color: var(--color-accent); }
+.choiceText { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.choiceLabel { font-size: var(--text-base); font-weight: var(--font-medium); color: var(--color-text); overflow-wrap: anywhere; }
+.choiceNote { font-size: var(--text-sm); color: var(--color-text-muted); overflow-wrap: anywhere; }
+
+.note { margin: 0; font-size: var(--text-sm); color: var(--color-text-muted); }
+.actions { display: flex; }

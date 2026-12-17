@@ -8,7 +8,7 @@ import { Button } from './Button'
 import styles from './RetryAction.module.css'
 
 interface RetryActionProps {
-  log: Pick<DocumentLogResponse, 'id' | 'status' | 'validationErrors' | 'rawInput' | 'fileName'>
+  log: Pick<DocumentLogResponse, 'id' | 'status' | 'validationErrors' | 'rawInput' | 'fileName' | 'hasFile' | 'originalDeletedAt'>
   /** Called with the re-queued (PENDING) document so the caller can follow it. */
   onRetried: (log: DocumentLogResponse) => void
 }

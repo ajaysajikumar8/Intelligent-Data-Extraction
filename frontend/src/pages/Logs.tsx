@@ -1,4 +1,6 @@
 import { Fragment, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import toast from 'react-hot-toast'
 import { ChevronDown, ChevronRight, Webhook, FileText, CheckCircle2, XCircle, Download, FileQuestion } from 'lucide-react'
 import { ingest, logs as logsApi, templates as templatesApi } from '../lib/api'
 import type { DocumentLogResponse, DocumentLogDetailResponse, ExtractionStatus, Source, TemplateResponse } from '../lib/types'
@@ -9,7 +11,8 @@ import { Button } from '../components/ui/Button'
 import { describeFailure } from '../lib/failure'
 import { FailureDetails } from '../components/ui/FailureDetails'
 import { RetryAction } from '../components/ui/RetryAction'
-import { ReviewForm } from '../components/ReviewForm'
+import { DocumentSideBySide } from '../components/DocumentSideBySide'
+import { isPlainRecord } from '../lib/format'
 import { exportLogsAsCsv, exportLogsAsJson } from '../lib/export'
 import { isInFlight, KEY_SOURCE_LABELS } from '../lib/status'
 import { progressHint } from '../lib/progress'
@@ -26,12 +29,46 @@ export function Logs() {
   const [details, setDetails] = useState<Record<string, DocumentLogDetailResponse>>({})
   const [loading, setLoading] = useState(true)
   const [skip, setSkip] = useState(0)
-  const [filterStatus, setFilterStatus] = useState<ExtractionStatus | ''>('')
+  // The status filter lives in the URL (?status=NEEDS_REVIEW) so the expiry banner can deep-link to it.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const statusParam = searchParams.get('status')
+  const filterStatus: ExtractionStatus | '' = STATUS_OPTIONS.find((s) => s === statusParam) ?? ''
+  const setFilterStatus = (status: ExtractionStatus | '') => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      if (status) next.set('status', status)
+      else next.delete('status')
+      return next
+    }, { replace: true })
+  }
   const [filterSource, setFilterSource] = useState<Source | ''>('')
   const [expanded, setExpanded] = useState<string | null>(null)
-  // Loaded the first time a NEEDS_REVIEW document is opened: the review form needs field types.
+  // Loaded the first time a document is opened: field order, and the review form's field types.
   const [templateList, setTemplateList] = useState<TemplateResponse[] | null>(null)
 
+
+  useEffect(() => { setSkip(0) }, [filterStatus])
+
+  // ?doc=<id> opens that document's details (e.g. "View the earlier document" on a duplicate).
+  const docParam = searchParams.get('doc')
+  useEffect(() => {
+    if (!docParam) return
+    setExpanded(docParam)
+    logsApi.get(docParam)
+      .then((data) => setDetails((prev) => ({ ...prev, [docParam]: data })))
+      .catch(() => toast.error('That document could not be found.'))
+  }, [docParam])
+
+  const closeDetails = () => {
+    setExpanded(null)
+    if (docParam) {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev)
+        next.delete('doc')
+        return next
+      }, { replace: true })
+    }
+  }
 
   useEffect(() => {
     setLoading(true)
@@ -74,13 +111,20 @@ export function Logs() {
 
   const openStatus = expanded ? details[expanded]?.status : undefined
   useEffect(() => {
-    if (openStatus !== 'NEEDS_REVIEW' || templateList) return
+    if (!openStatus || isInFlight(openStatus) || templateList) return
     templatesApi.list({ includeInactive: true }).then(setTemplateList).catch(() => setTemplateList([]))
   }, [openStatus, templateList])
 
   const handleCorrected = (updated: DocumentLogDetailResponse) => {
     setDetails((prev) => ({ ...prev, [updated.id]: updated }))
     setLogs((prev) => prev.map((l) => (l.id === updated.id ? { ...l, status: updated.status, extractedJson: updated.extractedJson } : l)))
+  }
+
+  const handleLogChange = (updated: DocumentLogDetailResponse) => {
+    setDetails((prev) => ({ ...prev, [updated.id]: updated }))
+    setLogs((prev) => prev.map((l) => (l.id === updated.id
+      ? { ...l, rawInput: updated.rawInput, hasFile: updated.hasFile, originalExpiresAt: updated.originalExpiresAt, originalDeletedAt: updated.originalDeletedAt }
+      : l)))
   }
 
   const handleRetried = (updated: DocumentLogResponse) => {
@@ -218,7 +262,7 @@ export function Logs() {
       {/* Slide-out Panel for Details */}
       <Drawer
         isOpen={!!expanded}
-        onClose={() => setExpanded(null)}
+        onClose={closeDetails}
         title="Document Lifecycle Details"
       >
         {expanded && (
@@ -254,7 +298,8 @@ export function Logs() {
                     <span className={styles.infoValue}>{details[expanded].fileName}</span>
                   </div>
                 )}
-                {details[expanded].rawInput && (
+                {/* Finished documents show their text in the "Original" pane below */}
+                {details[expanded].rawInput && isInFlight(details[expanded].status) && (
                   <div className={styles.infoRow}>
                     <span className={styles.infoKey}>Raw Text Input</span>
                     <pre className={styles.infoValuePre}>{details[expanded].rawInput}</pre>
@@ -270,68 +315,35 @@ export function Logs() {
                 </div>
                 {isInFlight(details[expanded].status) ? (
                   <ProgressPanel log={details[expanded]} />
-                ) : details[expanded].status === 'NEEDS_REVIEW' && details[expanded].extractedJson && !Array.isArray(details[expanded].extractedJson) ? (
-                  templateList ? (
-                    <ReviewForm
-                      key={details[expanded].id}
-                      log={details[expanded]}
-                      schema={templateList.find((t) => t.id === details[expanded!].templateId)?.schema ?? null}
-                      onSaved={handleCorrected}
-                    />
-                  ) : (
-                    <div className={styles.detailLoading}>Loading review form...</div>
-                  )
-                ) : details[expanded].extractedJson ? (
-                  <div className={styles.jsonContainer}>
-                    {typeof details[expanded].extractedJson === 'object' && !Array.isArray(details[expanded].extractedJson) ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                        {Object.entries(details[expanded].extractedJson as Record<string, unknown>).map(([key, value]) => {
-                          const score = details[expanded].confidenceScores?.[key]
-                          let color = 'var(--text-muted)'
-                          let bg = 'var(--bg-subtle)'
-                          if (score === 'High') { color = '#10b981'; bg = 'rgba(16, 185, 129, 0.1)' }
-                          if (score === 'Medium') { color = '#f59e0b'; bg = 'rgba(245, 158, 11, 0.1)' }
-                          if (score === 'Low') { color = '#ef4444'; bg = 'rgba(239, 68, 68, 0.1)' }
-                          
-                          return (
-                            <div key={key} style={{ padding: '12px', background: 'var(--bg-card)', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                                <strong style={{ color: 'var(--text-color)' }}>{key}</strong>
-                                {score && (
-                                  <span style={{ fontSize: '12px', padding: '2px 8px', borderRadius: '12px', background: bg, color: color, fontWeight: 500 }}>
-                                    {score} Confidence
-                                  </span>
-                                )}
-                              </div>
-                              <pre className={styles.json} style={{ margin: 0, border: 'none', background: 'var(--bg-body)' }}>
-                                {JSON.stringify(value, null, 2)}
-                              </pre>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    ) : (
-                      <pre className={styles.json}>
-                        {JSON.stringify(details[expanded].extractedJson, null, 2)}
-                      </pre>
-                    )}
-                  </div>
-                ) : details[expanded].status === 'FAILED' && describeFailure(details[expanded].validationErrors) ? (
-                  <FailureDetails failure={describeFailure(details[expanded].validationErrors)!}>
-                    <RetryAction log={details[expanded]} onRetried={handleRetried} />
-                  </FailureDetails>
-                ) : details[expanded].status === 'UNMATCHED' ? (
-                  <div style={{ background: 'var(--bg-warning-subtle, rgba(245, 158, 11, 0.1))', border: '1px solid var(--border-warning, #f59e0b)', borderRadius: '8px', padding: '16px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px', color: 'var(--text-warning, #d97706)' }}>
-                      <FileQuestion size={18} />
-                      <strong style={{ fontSize: '14px' }}>Template Not Found</strong>
-                    </div>
-                    <p style={{ fontSize: '13px', color: 'var(--text-color)', margin: 0, lineHeight: 1.5, opacity: 0.9 }}>
-                      We analyzed this document but couldn't match it to any of your active templates. If this is a new type of document, try creating a new Template for it on the Templates page.
-                    </p>
-                  </div>
+                ) : details[expanded].status === 'NEEDS_REVIEW' && isPlainRecord(details[expanded].extractedJson) && !templateList ? (
+                  <div className={styles.detailLoading}>Loading review form...</div>
                 ) : (
-                  <p className={styles.emptyText}>No data extracted.</p>
+                  <DocumentSideBySide
+                    log={details[expanded]}
+                    schema={templateList?.find((t) => t.id === details[expanded!].templateId)?.schema ?? null}
+                    onReviewSaved={handleCorrected}
+                    onLogChange={handleLogChange}
+                  >
+                    {!details[expanded].extractedJson && (
+                      details[expanded].status === 'FAILED' && describeFailure(details[expanded].validationErrors) ? (
+                        <FailureDetails failure={describeFailure(details[expanded].validationErrors)!}>
+                          <RetryAction log={details[expanded]} onRetried={handleRetried} />
+                        </FailureDetails>
+                      ) : details[expanded].status === 'UNMATCHED' ? (
+                        <div style={{ background: 'var(--bg-warning-subtle, rgba(245, 158, 11, 0.1))', border: '1px solid var(--border-warning, #f59e0b)', borderRadius: '8px', padding: '16px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px', color: 'var(--text-warning, #d97706)' }}>
+                            <FileQuestion size={18} />
+                            <strong style={{ fontSize: '14px' }}>Template Not Found</strong>
+                          </div>
+                          <p style={{ fontSize: '13px', color: 'var(--text-color)', margin: 0, lineHeight: 1.5, opacity: 0.9 }}>
+                            We analyzed this document but couldn't match it to any of your active templates. If this is a new type of document, try creating a new Template for it on the Templates page.
+                          </p>
+                        </div>
+                      ) : (
+                        <p className={styles.emptyText}>No data extracted.</p>
+                      )
+                    )}
+                  </DocumentSideBySide>
                 )}
               </div>
               

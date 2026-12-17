@@ -8,25 +8,37 @@ Routes
 ------
 POST   /api/v1/templates          — Create a new extraction template
 GET    /api/v1/templates          — List all active templates (workspace)
+POST   /api/v1/templates/suggest  — Propose fields from a sample document (nothing is saved)
 GET    /api/v1/templates/{id}     — Get a single template by ID
+GET    /api/v1/templates/{id}/rows        — Extractions as a table
+GET    /api/v1/templates/{id}/export.xlsx — Same table as an Excel file
 PUT    /api/v1/templates/{id}     — Update template (auto-bumps version)
 DELETE /api/v1/templates/{id}     — Soft-delete (isActive = false)
 """
 
+import asyncio
 import logging
-from typing import Any
+from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from prisma.models import User, Workspace
 from prisma.fields import Json
 
 from app.core.auth import get_current_workspace, get_optional_user
+from app.core import field_spec
+from app.core.config import get_settings
 from app.core.db import db
-from app.services import activity
+from app.core.signup_guard import enforce_limit
+from app.core.utils import validate_and_read_file
+from app.services import activity, ai_access, failures, field_suggester, gemini_service, spreadsheet, tabular
+from app.services.tabular import LineItems
 from app.core.template_library import LIBRARY_TEMPLATES, get_library_template
 from app.models.schemas import (
+    ExtractionStatus,
     TemplateCreate,
     TemplateResponse,
+    TemplateRowsResponse,
+    TemplateSuggestionResponse,
     TemplateUpdate,
     LibraryTemplateResponse,
 )
@@ -56,7 +68,7 @@ def _to_response(template: Any) -> TemplateResponse:
         workspaceId=template.workspaceId,
         name=template.name,
         description=template.description,
-        extractionSchema=raw_schema,
+        extractionSchema=field_spec.for_client(raw_schema),
         version=template.version,
         isActive=template.isActive,
         createdAt=template.createdAt,
@@ -84,7 +96,7 @@ async def create_template(
         data={
             "name": payload.name,
             "description": payload.description,
-            "extractionSchema": Json(payload.schema_),  # type: ignore[arg-type]
+            "extractionSchema": Json(field_spec.stamp_positions(payload.schema_)),  # type: ignore[arg-type]
             "workspace": {"connect": {"id": workspace.id}},
         }
     )
@@ -99,6 +111,105 @@ async def create_template(
         actor=activity.actor_for(current_user), target_type="template", target_id=template.id,
     )
     return _to_response(template)
+
+
+# ---------------------------------------------------------------------------
+# POST /templates/suggest — Propose fields from a sample document (ADR 019)
+# ---------------------------------------------------------------------------
+
+_SUGGEST_TIMEOUT_S = 60.0
+_SUGGEST_HTTP_STATUS = {
+    failures.FailureCode.RATE_LIMITED: status.HTTP_429_TOO_MANY_REQUESTS,
+    failures.FailureCode.AI_BUSY: status.HTTP_503_SERVICE_UNAVAILABLE,
+    failures.FailureCode.TIMEOUT: status.HTTP_504_GATEWAY_TIMEOUT,
+}
+
+
+@router.post("/suggest", response_model=TemplateSuggestionResponse)
+async def suggest_template(
+    raw_input: Optional[str] = Form(None, alias="rawInput"),
+    file: Optional[UploadFile] = File(None),
+    workspace: Workspace = Depends(get_current_workspace),
+) -> TemplateSuggestionResponse:
+    """
+    Propose a template (name and field-builder fields) from one sample document.
+
+    Nothing is stored, neither the sample nor the proposal: the caller edits it and saves it
+    with POST /templates. Costs one trial credit on the platform key (refunded if no
+    suggestion comes back) and is limited per workspace per hour.
+    """
+    text = (raw_input or "").strip()
+    if not text and file is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Add a sample file or paste its text.")
+    if len(text) > field_suggester.MAX_SAMPLE_CHARS:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            f"The sample text is too long: use at most {field_suggester.MAX_SAMPLE_CHARS:,} characters.",
+        )
+    file_bytes, mime_type = await validate_and_read_file(file) if file is not None else (None, None)
+
+    enforce_limit("template-suggest", workspace.id, get_settings().TEMPLATE_SUGGEST_LIMIT_PER_HOUR)
+    access = await ai_access.acquire(workspace)
+    if access.key_source is None:
+        raise HTTPException(
+            status.HTTP_402_PAYMENT_REQUIRED, failures.failure(failures.FailureCode.NO_AI_KEY).message,
+        )
+
+    try:
+        raw = await _ask_for_suggestion(access, text, file_bytes, mime_type)
+        suggestion = field_suggester.parse(raw)
+    except field_suggester.UnusableSuggestion as exc:
+        await _refund(access, workspace.id)
+        logger.warning("Template suggestion unusable for workspace %s: %s", workspace.id, exc)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "We couldn't suggest fields from this sample. Try a clearer copy, or build the fields yourself.",
+        )
+    except Exception as exc:  # noqa: BLE001 — provider errors become a user-safe message
+        await _refund(access, workspace.id)
+        failure = failures.failure(failures.FailureCode.TIMEOUT) if isinstance(exc, asyncio.TimeoutError) \
+            else failures.classify(exc)
+        logger.warning("Template suggestion failed for workspace %s: %s (%s)", workspace.id, failure.code.value, type(exc).__name__)
+        raise HTTPException(_SUGGEST_HTTP_STATUS.get(failure.code, status.HTTP_502_BAD_GATEWAY), failure.message)
+
+    return TemplateSuggestionResponse(
+        name=suggestion.name,
+        description=suggestion.description,
+        schema=suggestion.schema,
+        trialCreditUsed=access.trial_credit_held,
+    )
+
+
+async def _ask_for_suggestion(
+    access: ai_access.AiAccess, text: str, file_bytes: bytes | None, mime_type: str | None,
+) -> str:
+    """One Gemini call on the workspace key, falling back to the platform key on quota (as extraction does)."""
+    async def call(api_key: str | None) -> str:
+        if file_bytes is not None and text:
+            coro = gemini_service.generate_with_text_and_file(
+                field_suggester.PROMPT, text, file_bytes, mime_type or "application/octet-stream", api_key=api_key,
+            )
+        elif file_bytes is not None:
+            coro = gemini_service.generate_with_file(
+                field_suggester.PROMPT, file_bytes, mime_type or "application/octet-stream", api_key=api_key,
+            )
+        else:
+            coro = gemini_service.generate_text(f"{field_suggester.PROMPT}\nSample document:\n{text}", api_key=api_key)
+        return await asyncio.wait_for(coro, timeout=_SUGGEST_TIMEOUT_S)
+
+    if not access.custom_api_key:
+        return await call(None)
+    try:
+        return await call(access.custom_api_key)
+    except Exception as exc:
+        if access.allow_platform_fallback and gemini_service.is_quota_error(exc):
+            return await call(None)
+        raise
+
+
+async def _refund(access: ai_access.AiAccess, workspace_id: str) -> None:
+    if access.trial_credit_held:
+        await ai_access.refund_trial_credit(workspace_id)
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +252,7 @@ async def duplicate_library_template(
         data={
             "name": lib_template["name"],
             "description": lib_template.get("description"),
-            "extractionSchema": Json(lib_template["schema"]),  # type: ignore[arg-type]
+            "extractionSchema": Json(field_spec.stamp_positions(lib_template["schema"])),  # type: ignore[arg-type]
             "workspace": {"connect": {"id": workspace.id}},
         }
     )
@@ -213,6 +324,77 @@ async def get_template(
 
 
 # ---------------------------------------------------------------------------
+# GET /templates/{id}/rows — Results table
+# GET /templates/{id}/export.xlsx — Same table as a spreadsheet
+# ---------------------------------------------------------------------------
+
+# Documents that have extracted values worth tabulating.
+_TABLE_STATUSES = [ExtractionStatus.SUCCESS, ExtractionStatus.NEEDS_REVIEW]
+# One export is built in memory: cap it so a huge workspace cannot exhaust the process.
+_EXPORT_MAX_DOCUMENTS = 5000
+
+
+async def _template_or_404(template_id: str, workspace: Workspace) -> Any:
+    template = await db.template.find_first(where={"id": template_id, "workspaceId": workspace.id})
+    if not template:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Template '{template_id}' not found.")
+    return template
+
+
+def _rows_where(workspace: Workspace, template_id: str, statuses: list[ExtractionStatus] | None) -> dict[str, Any]:
+    return {
+        "workspaceId": workspace.id,
+        "templateId": template_id,
+        "status": {"in": [s.value for s in (statuses or _TABLE_STATUSES)]},
+    }
+
+
+@router.get("/{template_id}/rows", response_model=TemplateRowsResponse)
+async def list_template_rows(
+    template_id: str,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    statuses: list[ExtractionStatus] | None = Query(None, alias="status"),
+    line_items: LineItems = Query("collapse", alias="lineItems"),
+    workspace: Workspace = Depends(get_current_workspace),
+) -> TemplateRowsResponse:
+    """
+    Extractions of one template as a table, newest first. Paged by document; with
+    `lineItems=expand` a document contributes one row per line item.
+    """
+    template = await _template_or_404(template_id, workspace)
+    where = _rows_where(workspace, template_id, statuses)
+    documents = await db.documentlog.find_many(where=where, skip=skip, take=limit, order={"createdAt": "desc"})  # type: ignore[arg-type]
+    total = await db.documentlog.count(where=where)  # type: ignore[arg-type]
+    columns, rows = tabular.build(template.extractionSchema, documents, line_items)  # type: ignore[attr-defined]
+    return TemplateRowsResponse(columns=columns, rows=rows, total=total)  # type: ignore[arg-type]
+
+
+@router.get("/{template_id}/export.xlsx")
+async def export_template_xlsx(
+    template_id: str,
+    statuses: list[ExtractionStatus] | None = Query(None, alias="status"),
+    line_items: LineItems = Query("collapse", alias="lineItems"),
+    workspace: Workspace = Depends(get_current_workspace),
+) -> Response:
+    """The results table as an Excel workbook (newest first, up to 5,000 documents)."""
+    template = await _template_or_404(template_id, workspace)
+    documents = await db.documentlog.find_many(
+        where=_rows_where(workspace, template_id, statuses),  # type: ignore[arg-type]
+        take=_EXPORT_MAX_DOCUMENTS,
+        order={"createdAt": "desc"},
+    )
+    columns, rows = tabular.build(template.extractionSchema, documents, line_items)  # type: ignore[attr-defined]
+    content = spreadsheet.to_xlsx(template.name, columns, rows)
+    filename = spreadsheet.safe_filename(template.name)
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'},
+    )
+
+
+# ---------------------------------------------------------------------------
 # PUT /templates/{id} — Update
 # ---------------------------------------------------------------------------
 
@@ -247,7 +429,7 @@ async def update_template(
     if payload.isActive is not None:
         update_data["isActive"] = payload.isActive
     if payload.schema_ is not None:
-        update_data["extractionSchema"] = Json(payload.schema_)  # type: ignore[assignment]
+        update_data["extractionSchema"] = Json(field_spec.stamp_positions(payload.schema_))  # type: ignore[assignment]
         update_data["version"] = existing.version + 1
 
     if not update_data:

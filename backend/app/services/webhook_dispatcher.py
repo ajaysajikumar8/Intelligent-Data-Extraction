@@ -102,6 +102,11 @@ async def _dispatch_all(doc_log: DocumentLog) -> None:
             await _deliver(client, endpoint, doc_log, payload_bytes)
 
 
+def _checks(doc_log: DocumentLog) -> list[dict[str, Any]]:
+    checks = getattr(doc_log, "checks", None)
+    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+
+
 def _build_payload(doc_log: DocumentLog) -> dict[str, Any]:
     """Build the standard JSON payload we POST to customer servers."""
     base_data = {
@@ -116,6 +121,8 @@ def _build_payload(doc_log: DocumentLog) -> dict[str, Any]:
             "data": {
                 **base_data,
                 "message": "Manual review required in dashboard",
+                # Why it needs review (codes only: values aren't final until a human approves).
+                "reviewReasons": sorted({c.get("code") for c in _checks(doc_log) if c.get("severity") == "warning"}),
             }
         }
 
@@ -129,6 +136,7 @@ def _build_payload(doc_log: DocumentLog) -> dict[str, Any]:
             "mimeType": doc_log.mimeType,
             "extractedJson": doc_log.extractedJson,
             "confidenceScores": getattr(doc_log, "confidenceScores", None),
+            "checks": getattr(doc_log, "checks", None),
             "validationErrors": doc_log.validationErrors,
             "processingMs": doc_log.processingMs,
             "createdAt": doc_log.createdAt.isoformat() if doc_log.createdAt else None,

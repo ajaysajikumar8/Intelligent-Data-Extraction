@@ -7,6 +7,7 @@ import {
   Layers,
   LogOut,
   Settings,
+  Table2,
   Upload,
   Zap,
   Webhook
@@ -19,6 +20,7 @@ const NAV_ITEMS = [
   { to: '/dashboard', label: 'Overview',   Icon: BarChart3 },
   { to: '/submit',    label: 'Submit',      Icon: Upload },
   { to: '/logs',      label: 'Logs',        Icon: FileText },
+  { to: '/results',   label: 'Results',     Icon: Table2 },
   { to: '/activity',  label: 'Activity',    Icon: History, ownerOnly: true },
   { to: '/templates', label: 'Templates',   Icon: Layers },
   { to: '/integrations', label: 'Integrations', Icon: Webhook },

@@ -13,6 +13,7 @@ from app.models.schemas import (
     Role,
     UserResponse,
     WorkspaceRotateApiKeyResponse,
+    WorkspacePreferencesUpdate,
     WorkspaceUpdate,
     WorkspaceWithPlanResponse,
 )
@@ -199,3 +200,42 @@ async def get_workspace_members(
         order={"createdAt": "asc"},
     )
     return [UserResponse.model_validate(u) for u in users]
+
+
+_PREFERENCE_LABELS = {
+    "dateOrder": ("Dates in documents", {"DMY": "day first", "MDY": "month first", None: "ask when unsure"}),
+    "dateFormat": ("Saved date format", {"ISO": "YYYY-MM-DD", "DMY": "DD/MM/YYYY", "MDY": "MM/DD/YYYY"}),
+    "decimalSeparator": ("Amounts in documents", {"DOT": "1,234.56", "COMMA": "1.234,56", None: "ask when unsure"}),
+}
+
+
+@router.put("/current/preferences", response_model=WorkspaceWithPlanResponse)
+async def update_preferences(
+    payload: WorkspacePreferencesUpdate,
+    current_user: User = Depends(require_role(Role.OWNER)),
+) -> WorkspaceWithPlanResponse:
+    """
+    Document format preferences: how documents print dates and amounts, and how extracted
+    dates are saved (ADR 017). Applies to documents processed from now on. Owner only.
+    """
+    changes = {k: getattr(payload, k) for k in payload.model_fields_set}
+    if changes.get("dateFormat", "ISO") is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="dateFormat cannot be empty.")
+    before = await db.workspace.find_unique(where={"id": current_user.workspaceId})
+    updated = await db.workspace.update(
+        where={"id": current_user.workspaceId},
+        data=changes,  # type: ignore[arg-type]
+        include={"plan": True},
+    )
+    if not updated or not before:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found.")
+    for key, value in changes.items():
+        old = getattr(getattr(before, key), "value", getattr(before, key))
+        if old != value:
+            label, names = _PREFERENCE_LABELS[key]
+            await activity.record(
+                current_user.workspaceId, "workspace.preferences_changed",
+                f"{label}: {names.get(old, old)} → {names.get(value, value)}",
+                actor=activity.actor_for(current_user),
+            )
+    return WorkspaceWithPlanResponse.model_validate(updated)

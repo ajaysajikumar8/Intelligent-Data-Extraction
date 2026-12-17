@@ -53,7 +53,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from app.core.db import db
 from app.core.utils import validate_and_read_file
 from app.models.schemas import InboundResponse, Source
-from app.services import extraction_queue
+from app.services import extraction_queue, storage
 
 logger = logging.getLogger("app.api.inbound")
 router = APIRouter()
@@ -150,6 +150,12 @@ async def _run_pipeline(
         create_data["mimeType"] = mime_type
 
     doc_log = await db.documentlog.create(data=create_data)  # type: ignore[arg-type]
+
+    # Keep the original (ADR 018); a storage failure never fails the ingest (see storage.save_original).
+    if file_bytes is not None and mime_type:
+        file_key = await storage.save_original(workspace.id, doc_log.id, file_bytes, mime_type)
+        if file_key:
+            await db.documentlog.update(where={"id": doc_log.id}, data={"fileKey": file_key})
 
     # Shared queue also resolves the workspace's BYOAK key / fallback flag.
     extraction_queue.enqueue(

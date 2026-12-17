@@ -16,8 +16,12 @@ import { BatchPanel } from '../components/ui/BatchPanel'
 import { ProgressPanel } from '../components/ui/ProgressPanel'
 import { FailureDetails } from '../components/ui/FailureDetails'
 import { RetryAction } from '../components/ui/RetryAction'
+import { ExtractedFields } from '../components/ExtractedFields'
+import { RawJsonToggle } from '../components/DocumentSideBySide'
+import { isPlainRecord } from '../lib/format'
 import { exportLogsAsCsv, exportLogsAsJson } from '../lib/export'
 import { SAMPLE_DOCUMENT } from '../lib/sample'
+import { RETENTION_COPY } from '../lib/originals'
 import styles from './Submit.module.css'
 
 import { TemplateSelect } from '../components/ui/TemplateSelect'
@@ -314,6 +318,7 @@ export function Submit() {
               style={{ display: 'none' }}
               onChange={(e) => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }}
             />
+            <p className={styles.retentionNote}>{RETENTION_COPY}</p>
 
             {isBatch && creditLimit !== null && batchRunnable < files.length && (
               <div className={styles.creditNotice} role="status">
@@ -391,9 +396,20 @@ export function Submit() {
               )}
 
               {result.extractedJson ? (
-                <pre className={styles.json}>
-                  {JSON.stringify(result.extractedJson, null, 2)}
-                </pre>
+                <>
+                  {isPlainRecord(result.extractedJson) && (
+                    <ExtractedFields
+                      extracted={result.extractedJson}
+                      schema={matchedTemplate?.schema ?? null}
+                      scores={result.confidenceScores}
+                    />
+                  )}
+                  <RawJsonToggle
+                    key={result.id}
+                    value={result.extractedJson}
+                    defaultOpen={!isPlainRecord(result.extractedJson)}
+                  />
+                </>
               ) : failure ? (
                 <FailureDetails failure={failure}>
                   <RetryAction log={result} onRetried={handleRetried} />
