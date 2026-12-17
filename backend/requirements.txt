@@ -32,7 +32,7 @@ google-genai==1.5.0
 cryptography==43.0.3
 
 # HTTP Client (for webhook dispatcher — Phase 6)
-httpx==0.28.0
+httpx==0.28.1
 
 # Excel (.xlsx) export of results tables
 openpyxl==3.1.5
@@ -43,4 +43,3 @@ boto3==1.40.61
 # Testing
 pytest==8.3.3
 pytest-asyncio==0.24.0
-httpx==0.28.0
